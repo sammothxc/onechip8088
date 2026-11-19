@@ -1,0 +1,29 @@
+# Quartus II 11.0 generated files (same rules as onechipbook-dev).
+# .sof/.pof/.cdf stay tracked so known-good images can be flashed without a rebuild.
+db/
+incremental_db/
+output_files/
+greybox_tmp/
+*.qws
+*.qarlog
+*.bak
+*.rpt
+*.summary
+*.smsg
+*.pin
+*.jdi
+*.done
+
+# Simulation
+obj_dir/
+*.vcd
+*.fst
+
+# ESP-01S firmware (PlatformIO)
+esp/.pio/
+esp/.vscode/
+esp/src/secrets.h
+
+# Host tools
+__pycache__/
+*.pyc

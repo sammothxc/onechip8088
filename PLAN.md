@@ -1,0 +1,369 @@
+# onechip8088: ELKS on the OneChipBook-12
+
+Status: **planning**. Started 2026-11-19.
+
+## Goal
+
+Boot ELKS on the OneChipBook-12. The machine is a soft 8088 PC/XT-compatible system on the board's
+Cyclone I EP1C12 FPGA.
+
+- **End state:** power on, BIOS, ELKS from the SD card, with the built-in LCD and keyboard as the console.
+- **Way of working:** Claude writes nearly everything (RTL, firmware, tools). The build, flash and test
+  loop should run without you, so your time goes to eyes-on-hardware moments and decisions.
+
+## Verdict
+
+ELKS on this board is feasible. Nobody has published an x86 core for the OneChipBook, so we build a
+minimal XT. The board has everything ELKS needs:
+
+| ELKS needs | Source |
+|---|---|
+| 8086-class CPU | MCL86 soft 8088 (MIT license). It is the CPU inside MiSTer's PCXT core. |
+| 8253 PIT | ELKS runs channel 0 in mode 2 at 100 Hz (`timer-8254.c`). |
+| 8259 PIC | On 8088 builds ELKS keeps the BIOS setup (IRQ0–7 → INT 08h–0Fh). It only touches the mask register and EOI. Reprogramming happens only under `CONFIG_286_PMODE`. |
+| Disk access | BIOS INT 13h through `bioshd`, with no kernel changes. Later, a native SPI backend for `ssd-sd.c`. |
+| Console | Text memory at B800 plus the 6845 cursor and start-address registers (`console-direct.c`). A serial console also works. |
+| Keyboard | XT-style port 60h/61h with IRQ1 (`kbd-scancode.c`). |
+| Not needed | DMA, floppy controller, 8042 keyboard controller. |
+
+The tight resource is **block RAM, not logic**. The MCL86 microcode is 4096×32 bits, and bit 31 is never
+set, so it needs 31 of the 52 M4K blocks.
+
+## Principles (the "least painful" part)
+
+1. **One clock domain.** 21.47727 MHz × 3 = **64.43 MHz**, the clock your 1024×768 video stages already
+   use. The CPU bus, PIT, UART and SPI run on clock enables, so there are no clock-domain crossings.
+   This also works out exactly: 64.43 / 54 = 1.193182 MHz (PIT) and 64.43 / 9 = 7.16 MHz (PCXT turbo).
+2. **Debug bridge before the CPU.** A hardware block on the Wi-Fi link that can peek and poke memory
+   and I/O, hold or reset the CPU, and load firmware. Every later stage is observable from the host.
+3. **Simulate first, with the same tools.** The host tools talk to the Verilator model and to the real
+   board over the same protocol. Bugs are found where we can see waveforms.
+4. **Firmware loads at runtime.** BIOS, option ROM and disk images go into SDRAM over the link.
+   Changing them needs no Quartus run.
+5. **Reuse proven pieces.** Your stages 02–06, MCL86, the Apple II core's SDRAM timing on this exact
+   board, and KF8259/KF8253 as reference models.
+6. **Automate Quartus.** You only look at the LCD, type, or swap an SD card when needed.
+7. **Headless first.** ELKS gets a console over the link before we depend on video and keyboard. Video
+   is cheap here anyway because your text pipeline exists.
+
+## Hardware facts we rely on
+
+| Function | FPGA pins | Notes |
+|---|---|---|
+| Clock 21.47727 MHz | 28 (CLK0) | Use a 46.561 ns period in the SDC. |
+| SDRAM 32 MB (K4S561632E-like: 16-bit, 4 banks, 13 row / 9 col) | CLK 38, CKE 39, CS# 197, RAS# 196, CAS# 195, WE# 194, LDQM 193, UDQM 223, BA 200/201 | |
+| SDRAM address A0–A12 | 203 206 207 208 235 234 233 228 227 226 202 225 224 | |
+| SDRAM data D0–D15 | 181–188, 222 219 218 217 216 215 214 213 | |
+| VGA 6:6:6 | R 95 98 99 100 101 104, G 85–88 93 94, B 77–79 82–84, HS 75, VS 74 | Sync is active-low in every mode on this scaler. |
+| PS/2 (keyboard MCU) | CLK 68, DATA 67 | Sends Set 2 codes. |
+| SD card (SPI) | SCK 63, MOSI/CMD 64, MISO/DAT0 62, CS/DAT3 65 | DAT1 61 and DAT2 66 are unused. |
+| Audio 6-bit DACs | R 115–120; L 105–108, 113, 114 | |
+| LEDs | 43–50, plus LED9 on 240 | |
+| DIP switches | 53–60 | Physical SW1 = pin 53. |
+| FN+R reset (from the MCU, active-low) | 153 | |
+| **ESP-01S UART** | **FPGA TX → ESP RXD: 236 (net USBN1). ESP TXD → FPGA RX: 237 (net USBP1).** | 10k pull-downs on both. |
+| USB-A port | D+ 239 (USBP2), D− 238 (USBN2) | 33 Ω series resistors. |
+| DB9 #1 / #2 (3.3 V GPIO) | #1: 1–7. #2: 8, 11, 12, 13, 14, 15, 16 | DB9 pin 8 is GND, pin 9 is +5 V. Fallback serial link. |
+| Configuration | EPCS4 via the Active Serial header only | JTAG is tied off: TCK to GND, TMS/TDI high, TDO not connected. |
+
+> ⚠️ **ESP pins.** `06-uart/uart.qsf` puts the UART on 239/238. Schematic page 17 shows those pins
+> going to the USB-A port. The ESP-01S header (P15) is on **236/237**: RXD ← USBN1 ← pin 236, and
+> TXD → USBP1 → pin 237. The first bitstream (M0) tests this.
+
+Sources:
+- OneChipBook-12 Technical Reference Rev1.0 and its schematic, Rev0.3 on page 17.
+- The Apple II core's `.qsf` (a working full pin map).
+- `~/win10/onechipbook-dev`.
+
+Cyclone I EP1C12Q240C8 resources:
+- 12,060 LEs.
+- 52 M4K blocks (239,616 bits, about 26 KB byte-addressable).
+- 2 PLLs.
+- No hardware multipliers.
+
+## Architecture
+
+```
+21.477 MHz ─PLL×3─► 64.43 MHz (everything below is in this one domain)
+
+ MCL86 8088 ─┬─ SDRAM ctrl/arbiter ───────────────────────────── 32 MB SDRAM
+ (+ wrapper) ├─ VRAM 4 KB (BRAM, dual-port) ─ CGA text renderer ─ VGA ─► LCD scaler
+             ├─ 8259 PIC ◄─ IRQ0 PIT, IRQ1 keyboard, IRQ4 COM1
+             ├─ 8253 PIT ── ch2 + port 61h ─► audio DAC (PC speaker)
+             ├─ XT PPI/keyboard ◄─ Set2→Set1 ◄─ ps2_rx ◄─ keyboard MCU
+             ├─ COM1 (8250-compatible) ─┐
+             ├─ SPI ────────────────────┼─────────────────────────── SD card
+             ├─ disk mailbox ───────────┤
+             └─ POST latch (port 80h) ──┤
+ debug bridge (bus master: peek/poke, CPU reset/hold) ┤
+                                   link framer ── UART ≥921.6k ── ESP-01S ~Wi-Fi~ host daemon
+```
+
+### Memory map
+
+| Range | Contents |
+|---|---|
+| 00000–9FFFF | 640 KB RAM in SDRAM |
+| B8000–BFFFF | CGA text VRAM: 4 KB BRAM, mirrored. Can move to 16 KB in SDRAM later. |
+| C8000–C9FFF | Our INT 13h option ROM, in SDRAM and write-protected after load |
+| F0000–FFFFF | BIOS, in SDRAM and write-protected after load |
+| Above 1 MB | Free: framebuffers, a later PicoRV32 build, and so on |
+
+### I/O map
+
+| Ports | Device |
+|---|---|
+| 20–21 | PIC |
+| 40–43 | PIT |
+| 60–63 | XT PPI subset: keyboard data, port 61h control, config switches |
+| 80 | POST code latch, mirrored to the LEDs and readable over the link |
+| 3D4/3D5, 3D8, 3D9, 3DA | CRTC subset (cursor, start address, readback), mode, color, status with live retrace bits |
+| 3F8–3FF | COM1. Its bytes travel over the link to a PTY on the host. |
+| 300–30F (proposed) | onechip8088 devices: SPI/SD, disk mailbox, ID/turbo/DIP register |
+| 00–0F, 81–8F | No DMA. We stub the registers only if the BIOS POST insists. |
+
+### Block RAM budget (52 M4K)
+
+| Use | Blocks |
+|---|---|
+| MCL86 microcode, 4096×31 | 31 |
+| 8×16 font, 256 glyphs (your `vga_8x16.mif`) | 8 |
+| 4 KB text VRAM | 8 |
+| Spare | 5 |
+
+If it gets tight there are two fallbacks:
+- An 8×8 font, line-doubled: frees 4 blocks.
+- VRAM moved into SDRAM: frees 8 blocks.
+
+### Logic budget (estimates; the M0 fit test replaces these)
+
+| Block | LEs |
+|---|---|
+| MCL86 EU + BIU | ~2–3K |
+| PIC + PIT + PPI/keyboard | ~1–1.5K |
+| SDRAM controller and arbiter | ~0.5K |
+| CRTC and text renderer | ~0.5K |
+| COM1 + framer + debug bridge | ~1K |
+| SPI + SD loader | ~0.6K |
+| Glue | ~0.5K |
+| **Total** | **~6–7.5K of 12,060** |
+
+### CPU
+
+- **Version:** MicroCore Labs' **original** plain-Verilog MCL86 (MIT, rev 3.0, 2025-09-29). The MiSTer
+  copy is SystemVerilog and adds a second 4K×8 ROM copy (+8 M4K).
+- **Bus:** a wrapper turns the minimum-mode BIU into a simple synchronous bus: address, data, read,
+  write, I/O versus memory, interrupt acknowledge, ready.
+- **Speed:** 4.77 MHz-equivalent or 7.16 MHz, selected by DIP switch. ELKS doesn't care.
+- **Open question:** Fmax of the execution unit at 64 MHz on a C8-grade Cyclone I. If it falls short,
+  run it on a half-rate enable with multicycle constraints. The fit test tells us.
+- **If it misbehaves:** run the MIT-licensed SingleStepTests/8088 vectors against it in Verilator.
+- **Fallbacks:**
+  - s80x86: an 80186 core (GPL-3). It's SystemVerilog, so it would need sv2v. Its microcode is much
+    smaller.
+  - Next186: fit and license unverified.
+
+### Chipset
+
+- **Style:** compact Verilog-2001 blocks, each with a testbench, covering what the XT BIOS and ELKS
+  actually use.
+- **PIC:** ICW1–4 in single mode, the mask register, non-specific EOI, IRR/ISR reads, fixed priority,
+  and the interrupt vector.
+- **PIT:** three counters with modes 0, 2 and 3, latch, LSB/MSB access. Channel 0 drives IRQ0; channel 2
+  is gated through port 61h and drives the audio DAC.
+- **PPI:** port 61h with keyboard acknowledge and keyboard reset (inject AAh). Port 62h reports config
+  switches: memory size, CGA, zero floppy drives.
+- **Reference models:** KF8259/KF8253 from KFPC-XT (SystemVerilog, proven in PCXT). We use them as
+  references, or as sv2v drop-ins if ours misbehave.
+
+### Video
+
+- Your 1024×768 pipeline (`timing.v`, `char_rom`, `terminal.v`) renders an 80×25 grid of 8×16 cells,
+  which is 640×400 centered. Prettier 1.5× scaling can come later.
+- The CGA register subset sits in front of it. Attributes are 16 foreground colors, 8 background
+  colors and blink, mapped onto the 6-6-6 DAC.
+- **ELKS catch:** for CGA, `console-direct.c` assumes 4 pages (16 KB). With 4 KB of VRAM we either
+  patch ELKS to 1 page (its RAM-buffered virtual consoles keep Alt-Fn working) or move VRAM into SDRAM.
+
+### Keyboard
+
+`ps2_rx.v` feeds a Set 2→Set 1 translator: E0 passes through, and F0 becomes the break bit. The
+translator feeds the XT interface: port 60h, IRQ1, and the port 61h bit 7 acknowledge.
+
+### Disk
+
+Our INT 13h option ROM (NASM, about 1 KB) presents drive 80h with a fixed geometry. It has two
+backends:
+
+- **Link disk (development):** the ROM posts {operation, LBA, count, buffer} to a mailbox. The
+  hardware forwards the request to the host daemon, which writes the sectors straight into SDRAM through
+  the bridge and sets a done flag. The disk image lives on the host, so rebuilding ELKS and rebooting
+  never touches the SD card.
+- **SD (standalone):** single-block SPI reads and writes (CMD17/CMD24) from the ROM, using your 05-sdcard
+  init sequence: CMD0, CMD8, ACMD41, CMD58, with the SDHC flag.
+- **Selection:** a DIP switch, or a "host present" flag.
+
+ELKS uses the stock `bioshd` driver. Later, a native `ssd-sd.c` SPI backend (`spi-onechip.S`) is an
+upstreamable ELKS change.
+
+### BIOS
+
+- **Choice:** skiselev/8088_bios (GPL-3, NASM + CMake, maintained, has XT and Book8088 targets).
+  Configure it as an XT with no floppy controller or DMA, and patch where POST expects missing hardware.
+- **Alternative:** GLaBIOS (GPL-3).
+- **POST codes:** port 80h is visible remotely from the first instruction, so we always know where POST
+  stopped.
+
+### Firmware storage
+
+- **Development:** the host loads the BIOS and option ROM into SDRAM over the link, then releases CPU
+  reset.
+- **Standalone:** a hardware loader copies a firmware blob from a reserved high LBA on the SD card into
+  SDRAM before releasing reset. It grows out of your `05-sdcard` stage D multi-sector loader. ELKS
+  images written to LBA 0 with `dd` stay independent of it.
+- **Alternative:** append the BIOS to the EPCS4 after the bitstream (~290 KB used of 512 KB) and read
+  it through the ASMI block. More Quartus plumbing, so not preferred.
+
+### Debug link
+
+- **ESP firmware** (`esp/`): a plain TCP↔UART pipe on port 2323, with ArduinoOTA and HTTP `/update`
+  for updates. It starts at 115200 baud; we raise it to ≥921,600 with `/baud?set=` once the FPGA side
+  is proven. The LED is GPIO2, because on the ESP-01S GPIO1 is UART TX.
+- **Framing:** COBS/SLIP-style frames with a channel byte.
+
+  | Channel | Carries |
+  |---|---|
+  | 0 | Debug bridge |
+  | 1 | COM1 |
+  | 2 | Disk service |
+  | 3 | Events: POST codes, status |
+
+- **Host daemon** (`ocbd`, Python standard library only). It owns the connection and exposes:
+  - a CLI: peek, poke, load, reset, hold, and screen (renders VRAM as text);
+  - COM1 as a PTY, for `screen` now and `slattach` later;
+  - the disk server.
+- **Same protocol everywhere:** the daemon connects to the Verilator model over local TCP.
+- **Fallback transport:** a 3.3 V USB-TTL adapter on a DB9 port, same protocol.
+
+## Dev loop
+
+- **Edit:** on Linux. Quartus II 11.0 runs in the Win10 VM and reads the files through virtiofs.
+- **Build and program:**
+  - **Option A (preferred):** OpenSSH Server in the VM. Claude runs `quartus_sh --flow compile` and
+    `quartus_pgm -c USB-Blaster -m AS -o "p;<proj>.pof"` over ssh, then reads the reports from the share.
+  - **Option B (no networking):** a small PowerShell watcher in the VM runs build or program when a
+    request file appears in the share.
+- **Programmer access:** the USB-Blaster stays attached to the VM through virt-manager USB redirection.
+- **Shared folder:** either add `~/onechip8088` as a second virtiofs share, or keep the project under
+  `~/win10`.
+- **Simulation:** Verilator on the host, Icarus for small unit tests, GTKWave for waveforms.
+- **Your part:** looking at the LCD (or a photo), typing on the built-in keyboard, rare SD card swaps,
+  power cycles.
+
+## Milestones
+
+Each milestone ends on real hardware.
+
+**M0: Plumbing.** Mostly your one-time setup.
+- VM: ssh or the watcher, USB redirection, shared folder.
+- Host: `sudo apt install verilator iverilog gtkwave`. Allow Claude's routine commands.
+- ESP: bridge firmware in `esp/` (written). First flash with the USB dongle, OTA from then on.
+- Bitstream: link echo test on pins 236/237.
+- Fit test: MCL86 and its microcode alone, to get real LE, M4K and Fmax numbers.
+- *Exit:* Claude can build, flash, and exchange bytes with the FPGA over Wi-Fi with nobody touching
+  anything.
+
+**M1: Probe bitstream (no CPU).**
+- Debug bridge and framer.
+- SDRAM controller with a memtest.
+- VRAM and CGA text renderer, so the host can write to the LCD.
+- Raw SD sector access over SPI.
+- PS/2 capture, LEDs and DIP switches, the POST latch.
+- *Exit:* the host passes an SDRAM memtest, draws text on the LCD, reads SD sectors and sees keystrokes.
+
+**M2: 8088 in simulation.**
+- MCL86, the wrapper and the chipset in Verilator, with SDRAM, SD and PS/2 models and the same daemon.
+- Sequence: BIOS POST, INT 19h, the option ROM, then the link disk boots ELKS with its console on COM1.
+- *Exit:* an ELKS shell prompt in simulation.
+
+**M3: 8088 on hardware.**
+- The same RTL on the board. The BIOS is uploaded over Wi-Fi and ELKS boots from the host image.
+- *Exit:* an ELKS prompt on the LCD and on the COM1 PTY.
+
+**M4: Standalone.**
+- The firmware blob loads from SD at power-on, the SD backend serves INT 13h, and the console is the
+  keyboard and LCD.
+- *Exit:* power on to an ELKS login with no host involved.
+
+**M5 and later:** see the ideas section.
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| MCL86 can't run at 64 MHz on Cyclone I C8 | Half-rate enable with multicycle constraints, or a slower PLL output for the CPU |
+| Block RAM squeeze | 8×8 font; VRAM in SDRAM |
+| SDRAM at 64 MHz: clock phase and timing | Start from the Apple II core / OCM settings; M1 memtest before any CPU |
+| ESP link throughput or drops | DB9 USB-TTL fallback with the same protocol; frames carry checksums |
+| BIOS POST expects missing DMA or floppy hardware | Patch the BIOS; port 80h POST codes show exactly where it stops |
+| Quartus 11 quirks | Verilog-2001 only (SV goes through sv2v), plus the lessons in `06-uart/progress.md` |
+
+## Decisions and open questions
+
+Decided (2026-11-19):
+- `~/onechip8088` is its own git repo.
+- Quartus sees it through a second virtiofs share. Setup is in `docs/vm-setup.md`; a bind mount into
+  `~/win10` is the fallback.
+- The ESP-01S gets fresh firmware from `esp/`: the TCP bridge plus OTA. The first flash is by USB
+  dongle.
+
+Still open:
+1. ESP pins: the M0 echo bitstream tests 236/237 directly.
+2. VM automation: OpenSSH Server (A) or the file watcher (B), once the VM is healthy again.
+3. Once the ESP is flashed: can this host reach `onechip-esp.local` (or its IP)? May Claude push ESP
+   updates over the air?
+4. Host simulation tools: `sudo apt install verilator iverilog gtkwave`.
+
+## Ideas parking lot
+
+- **ELKS networking over the ESP.** COM1 is already bridged to a host PTY, so SLIP plus `ktcp` gives
+  ELKS a network: telnet and **dropbear86 SSH** into the OneChipBook over Wi-Fi. Alternatively, ESP
+  firmware that routes SLIP to Wi-Fi directly, with no host needed.
+- **Upstream to ELKS:** an onechip8088 config, the SPI backend for `ssd-sd.c`, and whichever 1-page
+  CGA handling we land on.
+- **The multi-CPU plan:** a PicoRV32 build on the same SDRAM, video, debug bridge and link (a separate
+  bitstream, shared blocks).
+- **Turbo:** 9.54 MHz.
+- **Video:** CGA graphics modes once VRAM is in SDRAM (16 KB); 1.5× text scaling.
+- **Sound:** PC speaker is part of M4. Adlib via jtopl only if logic room remains.
+- **Keyboard and mouse:** a soft USB host on the USB-A port is probably not worth the logic.
+
+## Notes on the earlier Fable answer
+
+Points we agree on:
+- MCL86 as the CPU.
+- Serial and headless first.
+- Trapping INT 13h for storage.
+- PS/2 to XT translation is easy.
+- A text console is enough for ELKS.
+- It fits the multi-CPU plan, and it costs weeks, not days.
+
+Corrections:
+- KFPC-XT is **SystemVerilog**, not plain Verilog. Quartus 11 and your Verilog-2001 convention mean
+  sv2v or rewriting.
+- The BIOS **can't** sit in M4K next to MCL86, because the microcode takes 31 of 52 blocks. It goes in
+  SDRAM.
+- The 8237 DMA isn't needed for ELKS.
+- Storage is mostly a small INT 13h ROM, because your `05-sdcard` stage already does SD init and
+  multi-sector reads. The real work is SDRAM plus integrating the CPU and chipset.
+
+## References
+
+- [OneChipBook-12 Technical Reference](https://media.tindie.com/datasheets/37510/2025-03-17-18-27-20/OneChipBOOK-12_Technical_Reference_Rev1.0_EN.pdf) (the old CloudFront link no longer resolves)
+- [Apple II core for OneChipBook](https://hackaday.io/project/206633-apple-2-fpga-core-for-onechipbook): working pin map, SDRAM, Quartus 11.0 SP1
+- [MCL86 (MicroCore Labs)](https://github.com/MicroCoreLabs/Projects/tree/master/MCL86/Core)
+- [PCXT_MiSTer](https://github.com/MiSTer-devel/PCXT_MiSTer): MCL86 integration, KFPC-XT chipset, BIOS builds
+- [8088_bios (Sergey Kiselev)](https://github.com/skiselev/8088_bios) · [GLaBIOS](https://github.com/640-KB/GLaBIOS)
+- [ELKS](https://github.com/ghaerr/elks) · [Discussion #1636: minimal hardware to boot](https://github.com/ghaerr/elks/discussions/1636)
+- [iceXt](https://github.com/bit-hack/iceXt) (CC BY-SA): small XT chipset in Verilog, SD INT 13h option ROM
+- [SingleStepTests/8088](https://github.com/SingleStepTests/8088) · [sv2v](https://github.com/zachjs/sv2v) · [s80x86](https://github.com/jamieiles/80x86)
