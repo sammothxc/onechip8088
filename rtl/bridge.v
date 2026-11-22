@@ -1,9 +1,14 @@
 // Debug bridge, channel 0: runs host commands from link_rx frames and answers through link_tx.
 // Wire format and opcodes: docs/link-protocol.md.
 //
-// One request at a time. The frame buffer belongs to this block from frame_ok until it goes idle
-// again (busy low), and link_rx drops anything that arrives meanwhile. The host waits for each
-// response.
+// One request at a time. The frame buffer belongs to this block from frame_ok until that frame
+// is handled (busy low), and link_rx drops anything that arrives meanwhile. The host waits for
+// each response. A frame that completes while a COM1 frame is going out is latched and handled
+// next.
+//
+// Channel 1 is COM1 (optional, COM=1): host frames {01, bytes...} feed com_rx_*, and whatever
+// the UART transmits (com_tx_*, from a FIFO with com_tx_n entries) goes to the host as
+// {01, up to 32 bytes} whenever the bridge has nothing else to do.
 //
 // Baud changes use the linktest scheme: BAUD answers at the old rate, switches once that answer
 // is out, then expects any good frame at the new rate within 2^TRIAL_LOG2 clocks (3.1 s).
@@ -50,7 +55,15 @@ module bridge #(
     output reg  [7:0]    spi_tx,
     input  wire [7:0]    spi_rx,
     input  wire          spi_done,
-    input  wire          spi_busy
+    input  wire          spi_busy,
+
+    input  wire          com_tx_valid,      // COM1 -> host (FIFO head)
+    input  wire [7:0]    com_tx_data,
+    input  wire [4:0]    com_tx_n,
+    output wire          com_tx_pop,
+    output reg           com_rx_valid,      // host -> COM1
+    output reg  [7:0]    com_rx_data,
+    input  wire          com_rx_ready
 );
     localparam [7:0] OP_PING    = 8'h00;
     localparam [7:0] OP_READ    = 8'h01;
@@ -94,9 +107,19 @@ module bridge #(
     localparam B_SP_F2   = 5'd22;
     localparam B_SP_WAIT = 5'd23;
     localparam B_SP_SEND = 5'd24;
+    localparam B_CRX     = 5'd25;           // channel 1 in: buffer bytes to COM1
+    localparam B_CRX_F1  = 5'd26;
+    localparam B_CRX_F2  = 5'd27;
+    localparam B_CTX_HDR = 5'd28;           // channel 1 out: COM1 bytes to the host
+    localparam B_CTX     = 5'd29;
 
     reg [4:0] state;
-    assign busy = (state != B_IDLE);
+    reg       pend;                         // a frame arrived while a COM1 frame was going out
+    reg [AW:0] pend_len;
+    assign busy = pend || (state != B_IDLE && state != B_CTX_HDR && state != B_CTX);
+
+    reg [5:0]  ctx_n;                       // COM1 bytes in the current outgoing frame
+    reg [AW:0] crx_k;
 
     // ---------------------------------------------------------------- request header
     reg [8*HDR_BYTES-1:0] hdr;
@@ -216,6 +239,15 @@ module bridge #(
                 tx_data  = m_addr[0] ? rword[15:8] : rword[7:0];    // little-endian, like x86
                 tx_last  = (rd_left == 16'd1);
             end
+            B_CTX_HDR: begin
+                tx_valid = 1'b1;
+                tx_data  = 8'h01;
+            end
+            B_CTX: begin
+                tx_valid = 1'b1;
+                tx_data  = com_tx_data;
+                tx_last  = (ctx_n == 6'd31) || (com_tx_n == 5'd1);
+            end
             B_SP_SEND: begin
                 tx_valid = 1'b1;
                 tx_data  = sp_rbyte;
@@ -231,6 +263,7 @@ module bridge #(
     end
 
     wire fire = tx_valid && tx_ready;
+    assign com_tx_pop = fire && (state == B_CTX);
 
     // ---------------------------------------------------------------- main FSM
     task respond;                           // send the 4-byte header, then go to `nxt`
@@ -265,8 +298,19 @@ module bridge #(
             spi_cs    <= 1'b0;
             spi_start <= 1'b0;
             spi_tx    <= 8'hFF;
+            pend      <= 1'b0;
+            pend_len  <= {(AW+1){1'b0}};
+            com_rx_valid <= 1'b0;
+            com_rx_data  <= 8'h00;
+            ctx_n     <= 6'd0;
+            crx_k     <= {(AW+1){1'b0}};
         end else begin
-            spi_start <= 1'b0;
+            spi_start    <= 1'b0;
+            com_rx_valid <= 1'b0;
+            if (frame_ok && state != B_IDLE) begin
+                pend     <= 1'b1;
+                pend_len <= frame_len;
+            end
             // Baud trial: a good frame at the new rate commits it; silence reverts it.
             if (trial) begin
                 if (frame_ok) begin
@@ -282,13 +326,17 @@ module bridge #(
 
             case (state)
                 B_IDLE:
-                    if (frame_ok) begin
-                        plen  <= frame_len - 2'd2;
+                    if (frame_ok || pend) begin
+                        plen  <= (frame_ok ? frame_len : pend_len) - 2'd2;
+                        pend  <= 1'b0;
                         ld_i  <= 4'd0;
                         ld_n  <= 4'd0;
                         ld_v1 <= 1'b0;
                         ld_v2 <= 1'b0;
                         state <= B_LOAD;
+                    end else if (com_tx_valid) begin
+                        ctx_n <= 6'd0;
+                        state <= B_CTX_HDR;
                     end
 
                 // Read the first HDR_BYTES bytes of the buffer into hdr (2-cycle RAM latency).
@@ -311,8 +359,11 @@ module bridge #(
                 B_DECODE: begin
                     r_op  <= h_op;
                     r_tag <= h_tag;
-                    if (h_chan != 8'd0)
-                        state <= B_IDLE;            // other channels: nothing listens yet
+                    if (h_chan == 8'd1) begin
+                        crx_k <= 1;                 // COM1 bytes start after the channel byte
+                        state <= B_CRX;
+                    end else if (h_chan != 8'd0)
+                        state <= B_IDLE;            // channels 2 and 3: nothing listens yet
                     else case (h_op)
                         OP_PING:
                             if (plen != 3) respond(ST_BADLEN, 1'b1, B_IDLE);
@@ -561,6 +612,35 @@ module bridge #(
                             state  <= B_IDLE;
                         end else
                             state <= B_SP_NEXT;
+                    end
+
+                // ---- channel 1 in: request bytes 1..plen-1 to the UART receive FIFO
+                B_CRX:
+                    if (crx_k == plen)
+                        state <= B_IDLE;
+                    else begin
+                        buf_raddr <= crx_k[AW-1:0];
+                        state     <= B_CRX_F1;
+                    end
+                B_CRX_F1:
+                    state <= B_CRX_F2;
+                B_CRX_F2:
+                    if (com_rx_ready && !com_rx_valid) begin
+                        com_rx_valid <= 1'b1;
+                        com_rx_data  <= buf_rdata;
+                        crx_k        <= crx_k + 1'b1;
+                        state        <= B_CRX;
+                    end
+
+                // ---- channel 1 out: one frame of up to 32 UART bytes
+                B_CTX_HDR:
+                    if (fire)
+                        state <= B_CTX;
+                B_CTX:
+                    if (fire) begin
+                        ctx_n <= ctx_n + 6'd1;
+                        if (tx_last)
+                            state <= B_IDLE;
                     end
 
                 // ---- BAUD: switch once the answer has left the UART

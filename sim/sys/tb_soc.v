@@ -1,0 +1,405 @@
+// Whole-SoC simulation (rtl/soc.v) with the SDRAM model behind the real controller. It plays the
+// host's part the way host/ocb.py will on hardware, except that the BIOS, the option ROM and
+// link-disk sectors go into the SDRAM model's array directly (through the link they'd cost
+// seconds of simulated time). Through the real link (SLIP frames on the ESP UART pins):
+//   - releasing the CPU (board register 8: run)
+//   - completing each link-disk request (board register 10h: done)
+//   - COM1 output, decoded from channel-1 frames
+//
+//   make -C sim vsoc XT_ARGS="+ms=30000"        (+type=..., +type_ms= as in tb_xt)
+`timescale 1ns/1ps
+module tb_soc;
+    reg clk = 1'b0;
+    always #11.64 clk = ~clk;                   // drives clk_21m; sys_pll_sim passes it through
+
+    reg  fnr_n = 1'b1;
+    reg  host_txd = 1'b1;
+    wire fpga_txd;
+    wire [7:0] led;
+    wire led9, vhs, vvs, sd_clk, sd_mosi, sd_cs_n;
+    wire [5:0] vr, vg, vb, dac_l, dac_r;
+    reg  ps2_clk = 1'b1, ps2_data = 1'b1;
+
+    wire        s_clk, s_cke, s_cs_n, s_ras_n, s_cas_n, s_we_n, s_ldqm, s_udqm;
+    wire [1:0]  s_ba;
+    wire [12:0] s_a;
+    wire [15:0] s_dq;
+
+    soc #(.SDRAM_INIT(200)) dut (
+        .clk_21m (clk), .fnr_n (fnr_n), .esp_txd (fpga_txd), .esp_rxd (host_txd),
+        .led (led), .led9 (led9), .vga_r (vr), .vga_g (vg), .vga_b (vb), .vga_hs (vhs),
+        .vga_vs (vvs), .sd_clk (sd_clk), .sd_mosi (sd_mosi), .sd_miso (1'b1), .sd_cs_n (sd_cs_n),
+        .ps2_clk (ps2_clk), .ps2_data (ps2_data), .dip (8'hFF), .dac_l (dac_l), .dac_r (dac_r),
+        .sdram_clk (s_clk), .sdram_cke (s_cke), .sdram_cs_n (s_cs_n), .sdram_ras_n (s_ras_n),
+        .sdram_cas_n (s_cas_n), .sdram_we_n (s_we_n), .sdram_ba (s_ba), .sdram_a (s_a),
+        .sdram_ldqm (s_ldqm), .sdram_udqm (s_udqm), .sdram_dq (s_dq)
+    );
+
+    sdram_model ram (
+        .clk (s_clk), .cke (s_cke), .cs_n (s_cs_n), .ras_n (s_ras_n), .cas_n (s_cas_n),
+        .we_n (s_we_n), .ba (s_ba), .a (s_a), .dqm ({s_udqm, s_ldqm}), .dq (s_dq)
+    );
+
+    integer cyc = 0;
+    always @(posedge clk) cyc <= cyc + 1;
+    function integer now_ms;
+        input dummy;
+        now_ms = cyc / 42955;
+    endfunction
+
+    // ---------------------------------------------------------------- SDRAM backdoor
+    // CPU physical byte address -> model word index: word = a >> 1, bank = word[10:9],
+    // row = word[23:11], col = word[8:0]; the model keeps {bank, row[7:0], col}.
+    function [18:0] widx(input [19:0] a);
+        reg [18:0] w;
+        begin
+            w = a[19:1];
+            widx = {w[10:9], w[18:11], w[8:0]};
+        end
+    endfunction
+    task poke(input [19:0] a, input [7:0] v);
+        begin
+            if (a[0]) ram.mem[widx(a)][15:8] = v;
+            else      ram.mem[widx(a)][7:0]  = v;
+        end
+    endtask
+    function [7:0] peek(input [19:0] a);
+        peek = a[0] ? ram.mem[widx(a)][15:8] : ram.mem[widx(a)][7:0];
+    endfunction
+
+    reg [7:0] bios [0:16383];
+    reg [7:0] rom  [0:2047];
+    integer i;
+    initial begin
+        for (i = 0; i < (1 << 19); i = i + 1) ram.mem[i] = 16'h0000;
+        $readmemh("build/bios.hex", bios);
+        $readmemh("build/linkdisk.hex", rom);
+        for (i = 0; i < 16384; i = i + 1) poke(20'hFC000 + i, bios[i]);
+        for (i = 0; i < 2048; i = i + 1)  poke(20'hC8000 + i, rom[i]);
+    end
+
+    // ---------------------------------------------------------------- link: host side
+    integer div = 373;
+    localparam BYTE_CYC = 10 * 373;
+
+    function [15:0] crc_upd(input [15:0] c, input [7:0] d);
+        integer k;
+        begin
+            crc_upd = c;
+            for (k = 7; k >= 0; k = k - 1)
+                crc_upd = {crc_upd[14:0], 1'b0} ^ ((crc_upd[15] ^ d[k]) ? 16'h1021 : 16'h0);
+        end
+    endfunction
+
+    task uart_send(input [7:0] v);
+        integer j;
+        begin
+            host_txd = 1'b0;
+            repeat (div) @(posedge clk);
+            for (j = 0; j < 8; j = j + 1) begin
+                host_txd = v[j];
+                repeat (div) @(posedge clk);
+            end
+            host_txd = 1'b1;
+            repeat (div) @(posedge clk);
+        end
+    endtask
+
+    task slip_send(input [7:0] v);
+        if (v == 8'hC0) begin uart_send(8'hDB); uart_send(8'hDC); end
+        else if (v == 8'hDB) begin uart_send(8'hDB); uart_send(8'hDD); end
+        else uart_send(v);
+    endtask
+
+    reg [7:0] req [0:63];
+    integer   req_n;
+    reg [7:0] tag = 0;
+    reg       link_lock = 0;                // one sender at a time
+
+    task send_frame;
+        integer k;
+        reg [15:0] c;
+        begin
+            while (link_lock) @(posedge clk);
+            link_lock = 1;
+            c = 16'hFFFF;
+            uart_send(8'hC0);
+            for (k = 0; k < req_n; k = k + 1) begin
+                slip_send(req[k]);
+                c = crc_upd(c, req[k]);
+            end
+            slip_send(c[15:8]);
+            slip_send(c[7:0]);
+            uart_send(8'hC0);
+            link_lock = 0;
+        end
+    endtask
+
+    task board_write(input [7:0] off, input [7:0] v);
+        begin
+            tag = tag + 1;
+            req[0] = 8'h00; req[1] = 8'h02; req[2] = tag;
+            req[3] = 8'h03; req[4] = 8'h00; req[5] = 8'h00; req[6] = off; req[7] = v;
+            req_n = 8;
+            send_frame;
+        end
+    endtask
+
+    // receiver: decode frames, print COM1 (channel 1) bytes
+    reg [7:0] cur [0:1023];
+    integer   cur_n = 0, ri, k2, com_bytes = 0, frames = 0;
+    reg       esc = 0;
+    reg [7:0] rb;
+    reg [15:0] rc;
+    initial begin
+        wait (dut.rst === 1'b0);
+        forever begin
+            @(negedge fpga_txd);
+            repeat (div / 2) @(posedge clk);
+            if (fpga_txd === 1'b0) begin
+                for (ri = 0; ri < 8; ri = ri + 1) begin
+                    repeat (div) @(posedge clk);
+                    rb[ri] = fpga_txd;
+                end
+                repeat (div) @(posedge clk);
+                if (rb == 8'hC0) begin
+                    if (cur_n >= 3) begin
+                        rc = 16'hFFFF;
+                        for (k2 = 0; k2 < cur_n; k2 = k2 + 1) rc = crc_upd(rc, cur[k2]);
+                        if (rc == 16'h0000) begin
+                            frames = frames + 1;
+                            if (cur[0] == 8'h01)
+                                for (k2 = 1; k2 < cur_n - 2; k2 = k2 + 1) begin
+                                    $write("%c", cur[k2]);
+                                    com_bytes = com_bytes + 1;
+                                end
+                        end else
+                            $display("[%0d ms] bad frame from the FPGA", now_ms(0));
+                    end
+                    cur_n = 0; esc = 0;
+                end else if (rb == 8'hDB)
+                    esc = 1;
+                else begin
+                    cur[cur_n] = esc ? ((rb == 8'hDC) ? 8'hC0 : (rb == 8'hDD) ? 8'hDB : rb) : rb;
+                    if (cur_n < 1023) cur_n = cur_n + 1;
+                    esc = 0;
+                end
+            end
+        end
+    end
+
+    // ---------------------------------------------------------------- link disk service
+    localparam DISK_MAX = 64 * 1024 * 1024;
+    reg [7:0] disk [0:DISK_MAX-1];
+    integer   disk_bytes = 0, dfd, di, dn, reqs = 0;
+    reg [8*256-1:0] disk_path;
+    initial begin
+        if (!$value$plusargs("disk=%s", disk_path)) disk_path = "build/disk.img";
+        dfd = $fopen(disk_path, "rb");
+        if (dfd != 0) begin disk_bytes = $fread(disk, dfd); $fclose(dfd); end
+        $display("link disk: %0d bytes from %0s", disk_bytes, disk_path);
+    end
+    initial begin
+        forever begin
+            @(posedge clk);
+            if (dut.ld_req === 1'b1) begin
+                dn = dut.ld_count * 512;
+                if (dut.ld_lba * 512 + dn <= disk_bytes)
+                    for (di = 0; di < dn; di = di + 1)
+                        if (dut.ld_cmd == 8'h02)
+                            poke((dut.ld_addr + di) & 20'hFFFFF, disk[dut.ld_lba * 512 + di]);
+                        else
+                            disk[dut.ld_lba * 512 + di] = peek((dut.ld_addr + di) & 20'hFFFFF);
+                reqs = reqs + 1;
+                if (reqs <= 3 || reqs % 100 == 0)
+                    $display("[%0d ms] disk request %0d: %s lba %0d x%0d", now_ms(0), reqs,
+                             dut.ld_cmd == 8'h02 ? "read" : "write", dut.ld_lba, dut.ld_count);
+                board_write(8'h10, (dut.ld_lba * 512 + dn <= disk_bytes) ? 8'h01 : 8'h03);
+                while (dut.ld_req === 1'b1) @(posedge clk);
+            end
+        end
+    end
+
+    // ---------------------------------------------------------------- screen and POST
+    task dump_screen;
+        integer r, c, cidx;
+        reg [7:0] ch;
+        begin
+            $display("---- screen ----");
+            for (r = 0; r < 25; r = r + 1) begin
+                for (c = 0; c < 80; c = c + 1) begin
+                    cidx = (dut.crt_start + r * 80 + c) & 11'h7FF;
+                    ch = dut.vr.lo[cidx];
+                    $write("%c", (ch >= 8'h20 && ch < 8'h7F) ? ch : 8'h2E);
+                end
+                $write("|\n");
+            end
+        end
+    endtask
+
+    // +memtrace=N: print the CPU's first N memory transactions below 100h (low RAM test)
+    integer memtrace, mt_n;
+    initial begin
+        mt_n = 0;
+        if (!$value$plusargs("memtrace=%d", memtrace)) memtrace = 0;
+    end
+    integer memword;
+    initial if (!$value$plusargs("memword=%h", memword)) memword = -1;
+    always @(posedge clk)
+        if (memword >= 0 && dut.c_mack && dut.c_mspace == 8'd0 && dut.c_maddr == memword)
+            $display("[%0d ms] cpu %s word %06h be %b wdata %04h rdata %04h (model %04h)", now_ms(0),
+                     dut.c_mwe ? "W" : "R", dut.c_maddr, dut.c_mbe, dut.c_mwdata, dut.mrdata,
+                     ram.mem[widx({dut.c_maddr[18:0], 1'b0})]);
+    always @(posedge clk)
+        if (mt_n < memtrace && dut.c_mack && dut.c_mspace == 8'd0 && dut.c_maddr < 24'h80) begin
+            mt_n = mt_n + 1;
+            $display("cpu %s word %06h be %b wdata %04h rdata %04h", dut.c_mwe ? "W" : "R",
+                     dut.c_maddr, dut.c_mbe, dut.c_mwdata, dut.mrdata);
+        end
+
+    reg [7:0] post_d = 8'h00;
+    always @(posedge clk)
+        if (dut.post != post_d) begin
+            if (dut.post < 8'h80) $display("[%0d ms] POST %02h", now_ms(0), dut.post);
+            post_d <= dut.post;
+        end
+
+    // ---------------------------------------------------------------- keyboard (PS/2, set 2)
+    // +type=<text> at +type_ms ("~" = Enter), sent as the keyboard MCU would: make code, then
+    // F0 + code, through ps2_rx and the set 2 -> 1 translator.
+    function [7:0] set2;
+        input [7:0] c;
+        case (c)
+            "a": set2 = 8'h1C; "b": set2 = 8'h32; "c": set2 = 8'h21; "d": set2 = 8'h23;
+            "e": set2 = 8'h24; "f": set2 = 8'h2B; "g": set2 = 8'h34; "h": set2 = 8'h33;
+            "i": set2 = 8'h43; "j": set2 = 8'h3B; "k": set2 = 8'h42; "l": set2 = 8'h4B;
+            "m": set2 = 8'h3A; "n": set2 = 8'h31; "o": set2 = 8'h44; "p": set2 = 8'h4D;
+            "q": set2 = 8'h15; "r": set2 = 8'h2D; "s": set2 = 8'h1B; "t": set2 = 8'h2C;
+            "u": set2 = 8'h3C; "v": set2 = 8'h2A; "w": set2 = 8'h1D; "x": set2 = 8'h22;
+            "y": set2 = 8'h35; "z": set2 = 8'h1A; "0": set2 = 8'h45; "1": set2 = 8'h16;
+            "2": set2 = 8'h1E; "3": set2 = 8'h26; "4": set2 = 8'h25; "5": set2 = 8'h2E;
+            "6": set2 = 8'h36; "7": set2 = 8'h3D; "8": set2 = 8'h3E; "9": set2 = 8'h46;
+            " ": set2 = 8'h29; "-": set2 = 8'h4E; ".": set2 = 8'h49; "/": set2 = 8'h4A;
+            "~": set2 = 8'h5A;
+            default: set2 = 8'h29;
+        endcase
+    endfunction
+
+    task ps2_send(input [7:0] v);
+        integer j;
+        reg [10:0] f;
+        begin
+            f = {1'b1, ~^v, v, 1'b0};
+            for (j = 0; j < 11; j = j + 1) begin
+                ps2_data = f[j];
+                #20000 ps2_clk = 1'b0;
+                #40000 ps2_clk = 1'b1;
+                #20000;
+            end
+            #200000;
+        end
+    endtask
+
+    reg [8*256-1:0] type_str;
+    integer type_ms, tlen, ti;
+    reg [7:0] tch;
+    initial begin
+        if ($value$plusargs("type=%s", type_str)) begin
+            if (!$value$plusargs("type_ms=%d", type_ms)) type_ms = 30000;
+            tlen = 0;
+            while (tlen < 256 && type_str[8*tlen +: 8] != 8'h00) tlen = tlen + 1;
+            wait (cyc >= type_ms * 42955);
+            $display("[%0d ms] typing %0d characters (PS/2 set 2)", now_ms(0), tlen);
+            for (ti = tlen - 1; ti >= 0; ti = ti - 1) begin
+                tch = type_str[8*ti +: 8];
+                ps2_send(set2(tch));
+                #15000000;
+                ps2_send(8'hF0);
+                ps2_send(set2(tch));
+                #15000000;
+            end
+        end
+    end
+
+    // ---------------------------------------------------------------- execution history
+    // A ring of the last 64 events: instruction dispatches (CS:IP of the opcode, the opcode) and
+    // interrupt acknowledges (vector). Printed once when the CPU first runs from RAM below
+    // 1000h:0 during POST (the BIOS never does), or at the end.
+    wire        tr_disp = !dut.cpu_rst && !dut.pc.cpu.eu.eu_stall_pipeline &&
+                          dut.pc.cpu.eu.eu_opcode_type == 3'h1 && dut.pc.cpu.eu.eu_jump_boolean &&
+                          dut.pc.cpu.eu.eu_opcode_jump_src == 3'h1;
+    reg  [47:0] ring [0:63];                // {type, cs, ip, byte}
+    wire [19:0] phys = {dut.pc.cpu.biu.biu_register_cs, 4'h0} + {4'h0, dut.pc.cpu.biu.pfq_addr_out};
+    integer     rp = 0, rk, dumped = 0;
+    task dump_ring;
+        integer q;
+        reg [47:0] e;
+        begin
+            $display("---- last %0d events (oldest first) ----", rp < 64 ? rp : 64);
+            for (q = (rp < 64 ? 0 : rp - 64); q < rp; q = q + 1) begin
+                e = ring[q % 64];
+                if (e[47:40] == 8'd1)
+                    $display("  %04h:%04h  op %02h", e[39:24], e[23:8], e[7:0]);
+                else
+                    $display("  INTA vector %02h  (CS:IP %04h:%04h)", e[7:0], e[39:24], e[23:8]);
+            end
+        end
+    endtask
+    always @(posedge clk) begin
+        if (tr_disp) begin
+            ring[rp % 64] = {8'd1, dut.pc.cpu.biu.biu_register_cs, dut.pc.cpu.biu.pfq_addr_out,
+                             dut.pc.cpu.eu.PFQ_TOP_BYTE};
+            rp = rp + 1;
+            if (!dumped && dut.post < 8'h20 && dut.post > 8'h01 &&
+                !(phys >= 20'hFC000) && !(phys >= 20'hC8000 && phys < 20'hC8800)) begin
+                dumped = 1;
+                $display("[%0d ms] CPU left the ROM at POST %02h", now_ms(0), dut.post);
+                dump_ring;
+            end
+        end
+        if (dut.pc.bus_inta && dut.pc.ack_r && dut.pc.bus_second) begin
+            ring[rp % 64] = {8'd2, dut.pc.cpu.biu.biu_register_cs, dut.pc.cpu.biu.pfq_addr_out,
+                             dut.pc.bus_rdata};
+            rp = rp + 1;
+        end
+    end
+
+    // ---------------------------------------------------------------- host polling traffic
+    // +poll: keep reading the link-disk registers like ocb.py boot does, so the bridge competes
+    // with the CPU for the memory arbiter all the time.
+    integer polls = 0;
+    initial begin
+        if ($test$plusargs("poll")) begin
+            wait (dut.cpu_run === 1'b1);
+            forever begin
+                tag = tag + 1;
+                req[0] = 8'h00; req[1] = 8'h01; req[2] = tag;
+                req[3] = 8'h03; req[4] = 8'h00; req[5] = 8'h00; req[6] = 8'h10;
+                req[7] = 8'h00; req[8] = 8'h0C; req_n = 9;
+                send_frame;
+                polls = polls + 1;
+                repeat (40 * BYTE_CYC) @(posedge clk);  // wait for the 12-byte answer
+            end
+        end
+    end
+
+    // ---------------------------------------------------------------- run
+    integer ms;
+    initial begin
+        if (!$value$plusargs("ms=%d", ms)) ms = 15000;
+        #50 fnr_n = 1'b0;
+        #500 fnr_n = 1'b1;
+        wait (dut.mready === 1'b1);
+        repeat (100) @(posedge clk);
+        $display("[%0d ms] SDRAM ready; releasing the CPU over the link", now_ms(0));
+        board_write(8'h08, 8'h03);              // run, turbo
+        wait (dut.cpu_run === 1'b1);
+        $display("[%0d ms] CPU running", now_ms(0));
+        wait (cyc >= ms * 42955);
+        $display("[%0d ms] end; POST %02h, CS:IP %04h:%04h, %0d disk requests, %0d COM1 bytes, %0d polls, SDRAM violations %0d",
+                 now_ms(0), dut.post, dut.pc.cpu.biu.biu_register_cs, dut.pc.cpu.biu.pfq_addr_out,
+                 reqs, com_bytes, polls, ram.errors);
+        dump_screen;
+        $finish;
+    end
+endmodule

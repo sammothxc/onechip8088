@@ -4,7 +4,7 @@ VVP      ?= vvp
 RTL      := ../rtl
 ARGS     ?=
 
-.PHONY: all linktest probe cpu_smoke sst xt vxt clean
+.PHONY: all linktest probe cpu_smoke sst xt vxt vsoc clean
 all: linktest probe cpu_smoke
 
 build:
@@ -81,6 +81,19 @@ build/vxt/vxt: $(XT_SRC) | build
 
 vxt: build/vxt/vxt build/bios.hex build/linkdisk.hex build/disk.img
 	./build/vxt/vxt $(XT_ARGS)
+
+# Whole SoC (rtl/soc.v) with the SDRAM model, playing the host over the link (Verilator)
+SOC_SRC := sys/tb_soc.v sys_pll_sim.v sdram_model.v $(RTL)/soc.v $(RTL)/uart_rx.v $(RTL)/uart_tx.v \
+           $(RTL)/crc16.v $(RTL)/link_rx.v $(RTL)/link_tx.v $(RTL)/bridge.v $(RTL)/sdram.v \
+           $(RTL)/spi_master.v $(RTL)/ps2_rx.v $(RTL)/kbd_xlat.v $(RTL)/video/timing.v \
+           $(RTL)/video/vram.v $(RTL)/video/cga_text.v $(RTL)/chipset/xt_core.v \
+           $(RTL)/chipset/pic8259.v $(RTL)/chipset/pit8253.v $(RTL)/chipset/ppi_xt.v \
+           $(RTL)/chipset/uart8250.v $(RTL)/chipset/linkdisk.v $(CPU_SRC)
+build/vsoc/vsoc: $(SOC_SRC) | build
+	$(VERILATOR) $(VFLAGS) --top-module tb_soc $(CPU_DEFS) $(VIDEO_DEFS) --Mdir build/vsoc -o vsoc $(SOC_SRC) > build/vsoc.log 2>&1 || (grep -E "%Error" build/vsoc.log | head -20; false)
+
+vsoc: build/vsoc/vsoc build/bios.hex build/linkdisk.hex build/disk.img
+	./build/vsoc/vsoc $(XT_ARGS)
 
 clean:
 	rm -rf build

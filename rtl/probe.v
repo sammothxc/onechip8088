@@ -227,7 +227,14 @@ module probe (
         .spi_tx    (spi_tx),
         .spi_rx    (spi_rx),
         .spi_done  (spi_done),
-        .spi_busy  (spi_busy)
+        .spi_busy  (spi_busy),
+        .com_tx_valid (1'b0),
+        .com_tx_data  (8'h00),
+        .com_tx_n     (5'd0),
+        .com_tx_pop   (),
+        .com_rx_valid (),
+        .com_rx_data  (),
+        .com_rx_ready (1'b1)
     );
 
     sdram mem (

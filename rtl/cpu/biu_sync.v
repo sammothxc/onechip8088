@@ -12,6 +12,7 @@
 //    - the cycle-accuracy counter decrements once every cc_div core clocks (cc_div = 9 at
 //      42.95 MHz is 4.77 MHz, 6 is 7.16 MHz); turbo forces BIU_CLK_COUNTER_ZERO.
 //    - INTR is sampled every core clock instead of on CLK rising edges.
+//    - code fetches don't overwrite BIU_RETURN_DATA (see the steering state below).
 //  Word transfers are still two byte cycles, the second at addr_out_temp[15:0] + 1 as in
 //  biu_min.
 //
@@ -627,15 +628,22 @@ else
               end
 
 
-      //  Steer the data (biu_min state 40)
+      //  Steer the data (biu_min state 40), for data cycles only. biu_min also steers code
+      //  fetches here, which is harmless there: its next bus cycle is ~78 clocks away, long
+      //  after the EU has taken BIU_RETURN_DATA. Here a prefetch can finish within a few
+      //  clocks of a data read and overwrite the value before the EU reads it (seen as MOVS
+      //  writing the next code byte instead of the byte it read).
       8'h04 : begin
-                if (s_bits!=3'b000 && (word_cycle==1'b1 && byte_num==1'b1))
+                if (s_bits!=3'b100)
                   begin
-                    biu_return_data_int[15:8] <= latched_data_in[7:0];
-                  end
-                else
-                  begin
-                    biu_return_data_int[15:0] <= { 8'h00 , latched_data_in[7:0] };
+                    if (s_bits!=3'b000 && (word_cycle==1'b1 && byte_num==1'b1))
+                      begin
+                        biu_return_data_int[15:8] <= latched_data_in[7:0];
+                      end
+                    else
+                      begin
+                        biu_return_data_int[15:0] <= { 8'h00 , latched_data_in[7:0] };
+                      end
                   end
               end
 

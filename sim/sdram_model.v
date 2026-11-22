@@ -8,7 +8,8 @@
 //   - tRC between ACTIVATEs to one bank;
 //   - AUTO REFRESH with a bank open, and refresh gaps longer than REF_MAX clocks.
 // Read data is driven tAC after the first clock edge after READ and held tOH past the second,
-// like the real part. Storage covers {bank, row[6:0], col} (256K words); tests stay inside it.
+// like the real part. Storage covers {bank, row[7:0], col} (512K words = the PC's 1 MB);
+// tests stay inside it.
 `timescale 1ns/1ps
 module sdram_model #(
     parameter real T_AC    = 6.0,
@@ -26,7 +27,7 @@ module sdram_model #(
     input  wire [1:0]  dqm,
     inout  wire [15:0] dq
 );
-    reg [15:0] mem [0:(1<<18)-1];
+    reg [15:0] mem [0:(1<<19)-1];
     integer    errors = 0;
     integer    reads = 0, writes = 0, refreshes = 0;
 
@@ -44,7 +45,11 @@ module sdram_model #(
     reg [15:0] dq_drv;
     reg        dq_en = 0;
     assign dq = dq_en ? dq_drv : 16'bz;
-    assign (weak0, weak1) dq = 16'h5A5A;     // an undriven bus reads as junk, not X
+`ifndef VERILATOR
+    // An undriven bus reads as junk, not X (Icarus). Verilator ignores drive strengths and
+    // would OR this into real data, so there the idle bus is just 0/Z.
+    assign (weak0, weak1) dq = 16'h5A5A;
+`endif
 
     integer i;
     initial for (i = 0; i < 4; i = i + 1) begin
@@ -58,8 +63,8 @@ module sdram_model #(
         end
     endtask
 
-    function [17:0] idx(input [1:0] b, input [12:0] r, input [8:0] c);
-        idx = {b, r[6:0], c};
+    function [18:0] idx(input [1:0] b, input [12:0] r, input [8:0] c);
+        idx = {b, r[7:0], c};
     endfunction
 
     wire [3:0] cmd = {cs_n, ras_n, cas_n, we_n};

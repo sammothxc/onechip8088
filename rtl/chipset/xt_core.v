@@ -73,7 +73,9 @@ module xt_core (
 
     input  wire [7:2]  irq_ext,         // IRQ2,3,5,6,7 (bit 4 unused: COM1 is internal)
     output reg  [7:0]  post,
-    output wire        cpu_halted_dbg
+    output wire        cpu_halted_dbg,
+    output wire [15:0] dbg_cs,
+    output wire [15:0] dbg_ip
 );
     // ---------------------------------------------------------------- CPU
     wire        bus_req, bus_we, bus_io, bus_inta, bus_second, bus_ack;
@@ -100,7 +102,9 @@ module xt_core (
         .bus_second (bus_second),
         .bus_wdata  (bus_wdata),
         .bus_ack    (bus_ack),
-        .bus_rdata  (bus_rdata)
+        .bus_rdata  (bus_rdata),
+        .dbg_cs     (dbg_cs),
+        .dbg_ip     (dbg_ip)
     );
 
     // ---------------------------------------------------------------- I/O decode

@@ -1,0 +1,190 @@
+# M3 SoC: the probe plus the PC/XT (MCL86 + chipset). See rtl/soc.v.
+# Quartus II 11.0 (Build 157 Web Edition)
+
+set_global_assignment -name FAMILY Cyclone
+set_global_assignment -name DEVICE EP1C12Q240C8
+set_global_assignment -name TOP_LEVEL_ENTITY soc
+set_global_assignment -name ORIGINAL_QUARTUS_VERSION 11.0
+set_global_assignment -name LAST_QUARTUS_VERSION 11.0
+set_global_assignment -name DEVICE_FILTER_PIN_COUNT 240
+set_global_assignment -name DEVICE_FILTER_SPEED_GRADE 8
+set_global_assignment -name ERROR_CHECK_FREQUENCY_DIVISOR 1
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 85
+set_global_assignment -name STRATIX_DEVICE_IO_STANDARD "3.3-V LVTTL"
+set_global_assignment -name USE_CONFIGURATION_DEVICE ON
+set_global_assignment -name CYCLONE_CONFIGURATION_DEVICE EPCS4
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED"
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS_NO_OUTPUT_GND "AS INPUT TRI-STATED"
+set_global_assignment -name VERILOG_CONSTANT_LOOP_LIMIT 10000
+
+set_global_assignment -name VERILOG_FILE ../../rtl/sys_pll.v
+set_global_assignment -name VERILOG_FILE ../../rtl/uart_rx.v
+set_global_assignment -name VERILOG_FILE ../../rtl/uart_tx.v
+set_global_assignment -name VERILOG_FILE ../../rtl/crc16.v
+set_global_assignment -name VERILOG_FILE ../../rtl/link_rx.v
+set_global_assignment -name VERILOG_FILE ../../rtl/link_tx.v
+set_global_assignment -name VERILOG_FILE ../../rtl/bridge.v
+set_global_assignment -name VERILOG_FILE ../../rtl/sdram.v
+set_global_assignment -name VERILOG_FILE ../../rtl/video/timing.v
+set_global_assignment -name VERILOG_FILE ../../rtl/video/vram.v
+set_global_assignment -name VERILOG_FILE ../../rtl/video/cga_text.v
+set_global_assignment -name VERILOG_FILE ../../rtl/spi_master.v
+set_global_assignment -name VERILOG_FILE ../../rtl/ps2_rx.v
+set_global_assignment -name VERILOG_FILE ../../rtl/kbd_xlat.v
+set_global_assignment -name VERILOG_FILE ../../rtl/mcl86/eu_rom.v
+set_global_assignment -name VERILOG_FILE ../../rtl/mcl86/eu.v
+set_global_assignment -name VERILOG_FILE ../../rtl/cpu/biu_sync.v
+set_global_assignment -name VERILOG_FILE ../../rtl/cpu/cpu86.v
+set_global_assignment -name VERILOG_FILE ../../rtl/chipset/pic8259.v
+set_global_assignment -name VERILOG_FILE ../../rtl/chipset/pit8253.v
+set_global_assignment -name VERILOG_FILE ../../rtl/chipset/ppi_xt.v
+set_global_assignment -name VERILOG_FILE ../../rtl/chipset/uart8250.v
+set_global_assignment -name VERILOG_FILE ../../rtl/chipset/linkdisk.v
+set_global_assignment -name VERILOG_FILE ../../rtl/chipset/xt_core.v
+set_global_assignment -name VERILOG_FILE ../../rtl/soc.v
+set_global_assignment -name SDC_FILE soc.sdc
+
+# Pins: ESP as found by linktest; SDRAM as in the Apple II core's proven .qsf.
+set_location_assignment PIN_28 -to clk_21m
+set_location_assignment PIN_153 -to fnr_n
+set_location_assignment PIN_236 -to esp_txd
+set_location_assignment PIN_237 -to esp_rxd
+set_location_assignment PIN_240 -to led9
+set_location_assignment PIN_38 -to sdram_clk
+set_location_assignment PIN_39 -to sdram_cke
+set_location_assignment PIN_197 -to sdram_cs_n
+set_location_assignment PIN_196 -to sdram_ras_n
+set_location_assignment PIN_195 -to sdram_cas_n
+set_location_assignment PIN_194 -to sdram_we_n
+set_location_assignment PIN_193 -to sdram_ldqm
+set_location_assignment PIN_223 -to sdram_udqm
+set_location_assignment PIN_200 -to sdram_ba[0]
+set_location_assignment PIN_201 -to sdram_ba[1]
+set_location_assignment PIN_43 -to led[0]
+set_location_assignment PIN_44 -to led[1]
+set_location_assignment PIN_45 -to led[2]
+set_location_assignment PIN_46 -to led[3]
+set_location_assignment PIN_47 -to led[4]
+set_location_assignment PIN_48 -to led[5]
+set_location_assignment PIN_49 -to led[6]
+set_location_assignment PIN_50 -to led[7]
+set_location_assignment PIN_203 -to sdram_a[0]
+set_location_assignment PIN_206 -to sdram_a[1]
+set_location_assignment PIN_207 -to sdram_a[2]
+set_location_assignment PIN_208 -to sdram_a[3]
+set_location_assignment PIN_235 -to sdram_a[4]
+set_location_assignment PIN_234 -to sdram_a[5]
+set_location_assignment PIN_233 -to sdram_a[6]
+set_location_assignment PIN_228 -to sdram_a[7]
+set_location_assignment PIN_227 -to sdram_a[8]
+set_location_assignment PIN_226 -to sdram_a[9]
+set_location_assignment PIN_202 -to sdram_a[10]
+set_location_assignment PIN_225 -to sdram_a[11]
+set_location_assignment PIN_224 -to sdram_a[12]
+set_location_assignment PIN_181 -to sdram_dq[0]
+set_location_assignment PIN_182 -to sdram_dq[1]
+set_location_assignment PIN_183 -to sdram_dq[2]
+set_location_assignment PIN_184 -to sdram_dq[3]
+set_location_assignment PIN_185 -to sdram_dq[4]
+set_location_assignment PIN_186 -to sdram_dq[5]
+set_location_assignment PIN_187 -to sdram_dq[6]
+set_location_assignment PIN_188 -to sdram_dq[7]
+set_location_assignment PIN_222 -to sdram_dq[8]
+set_location_assignment PIN_219 -to sdram_dq[9]
+set_location_assignment PIN_218 -to sdram_dq[10]
+set_location_assignment PIN_217 -to sdram_dq[11]
+set_location_assignment PIN_216 -to sdram_dq[12]
+set_location_assignment PIN_215 -to sdram_dq[13]
+set_location_assignment PIN_214 -to sdram_dq[14]
+set_location_assignment PIN_213 -to sdram_dq[15]
+
+# VGA to the LCD scaler (6-6-6), as in onechipbook-dev/03-keyboard
+set_location_assignment PIN_75 -to vga_hs
+set_location_assignment PIN_74 -to vga_vs
+set_location_assignment PIN_95 -to vga_r[0]
+set_location_assignment PIN_98 -to vga_r[1]
+set_location_assignment PIN_99 -to vga_r[2]
+set_location_assignment PIN_100 -to vga_r[3]
+set_location_assignment PIN_101 -to vga_r[4]
+set_location_assignment PIN_104 -to vga_r[5]
+set_location_assignment PIN_85 -to vga_g[0]
+set_location_assignment PIN_86 -to vga_g[1]
+set_location_assignment PIN_87 -to vga_g[2]
+set_location_assignment PIN_88 -to vga_g[3]
+set_location_assignment PIN_93 -to vga_g[4]
+set_location_assignment PIN_94 -to vga_g[5]
+set_location_assignment PIN_77 -to vga_b[0]
+set_location_assignment PIN_78 -to vga_b[1]
+set_location_assignment PIN_79 -to vga_b[2]
+set_location_assignment PIN_82 -to vga_b[3]
+set_location_assignment PIN_83 -to vga_b[4]
+set_location_assignment PIN_84 -to vga_b[5]
+
+# SD card, SPI mode (as onechipbook-dev/05-sdcard); pull-ups and drive as in the Apple II core
+set_location_assignment PIN_63 -to sd_clk
+set_location_assignment PIN_64 -to sd_mosi
+set_location_assignment PIN_62 -to sd_miso
+set_location_assignment PIN_65 -to sd_cs_n
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sd_miso
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sd_mosi
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sd_cs_n
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sd_clk
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sd_mosi
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sd_cs_n
+
+# PS/2 from the keyboard MCU (as onechipbook-dev/03-keyboard; pull-ups as in the Apple II core)
+set_location_assignment PIN_68 -to ps2_clk
+set_location_assignment PIN_67 -to ps2_data
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to ps2_clk
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to ps2_data
+
+# DIP switches; physical SW1 = PIN_53 = dip[0]
+set_location_assignment PIN_53 -to dip[0]
+set_location_assignment PIN_54 -to dip[1]
+set_location_assignment PIN_55 -to dip[2]
+set_location_assignment PIN_56 -to dip[3]
+set_location_assignment PIN_57 -to dip[4]
+set_location_assignment PIN_58 -to dip[5]
+set_location_assignment PIN_59 -to dip[6]
+set_location_assignment PIN_60 -to dip[7]
+
+# Audio DACs (PC speaker on both): right SR0-5 = 115-120; left SL0-3 = 105-108, SL4-5 = 113-114
+set_location_assignment PIN_115 -to dac_r[0]
+set_location_assignment PIN_116 -to dac_r[1]
+set_location_assignment PIN_117 -to dac_r[2]
+set_location_assignment PIN_118 -to dac_r[3]
+set_location_assignment PIN_119 -to dac_r[4]
+set_location_assignment PIN_120 -to dac_r[5]
+set_location_assignment PIN_105 -to dac_l[0]
+set_location_assignment PIN_106 -to dac_l[1]
+set_location_assignment PIN_107 -to dac_l[2]
+set_location_assignment PIN_108 -to dac_l[3]
+set_location_assignment PIN_113 -to dac_l[4]
+set_location_assignment PIN_114 -to dac_l[5]
+
+# SDRAM I/O: registers in the I/O cells for tight, repeatable timing; drive and pull-ups as in
+# the Apple II core.
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to sdram_a
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to sdram_ba
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to sdram_cs_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to sdram_ras_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to sdram_cas_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to sdram_we_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to sdram_ldqm
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to sdram_udqm
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to sdram_dq
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to sdram_dq
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to sdram_dq
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sdram_dq
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_a
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_ba
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_dq
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_cke
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_cs_n
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_ras_n
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_cas_n
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_we_n
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_ldqm
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_udqm
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sdram_clk

@@ -1,0 +1,468 @@
+// onechip8088 SoC (M3): the M1 probe (debug bridge, SDRAM, CGA text video, SD/SPI, PS/2 capture,
+// LEDs/DIP) plus the PC/XT (xt_core: MCL86 + chipset), sharing memory through an arbiter.
+//
+//   host <-Wi-Fi-> ESP <-UART-> link (SLIP/CRC) <-> bridge -+-> arbiter -+-> sdram -> 32 MB SDRAM
+//                                     channel 1 = COM1      |            +-> VRAM, video and
+//                                                 xt_core --+                board registers
+//   keyboard MCU -> ps2_rx -> kbd_xlat (set 2 -> 1) -> PPI      VRAM -> cga_text -> LCD
+//
+// The CPU is held in reset until the host sets "run" (board register 8, bit 0), after loading
+// the BIOS (FC000) and the link-disk option ROM (C8000) into SDRAM. While it runs, the video
+// takes the CPU's CRTC state; before that, the bridge's video registers (space 2), so the host
+// can still draw. The host also serves link-disk requests (board registers 10h-1Bh) and
+// carries COM1 on link channel 1. Board registers are in docs/link-protocol.md.
+//
+// LEDs, status mode (physical labels count from 1):
+//   LED1 SDRAM ready  LED2 frame in  LED3 frame out  LED4 bad frame (sticky)  LED5 baud trial
+//   LED6 keystroke  LED7 disk request  LED8 CPU running     LED9 heartbeat
+module soc #(
+    parameter SDRAM_INIT = 16384         // SDRAM power-up wait in clocks (simulation shortens it)
+) (
+    input  wire        clk_21m,             // PIN_28
+    input  wire        fnr_n,               // PIN_153, FN+R
+    output wire        esp_txd,             // PIN_236
+    input  wire        esp_rxd,             // PIN_237
+    output wire [7:0]  led,
+    output wire        led9,
+
+    output wire [5:0]  vga_r,
+    output wire [5:0]  vga_g,
+    output wire [5:0]  vga_b,
+    output wire        vga_hs,
+    output wire        vga_vs,
+
+    output wire        sd_clk,
+    output wire        sd_mosi,
+    input  wire        sd_miso,
+    output wire        sd_cs_n,
+
+    input  wire        ps2_clk,
+    input  wire        ps2_data,
+    input  wire [7:0]  dip,
+
+    output wire [5:0]  dac_l,               // audio: PC speaker on both channels
+    output wire [5:0]  dac_r,
+
+    output wire        sdram_clk,
+    output wire        sdram_cke,
+    output wire        sdram_cs_n,
+    output wire        sdram_ras_n,
+    output wire        sdram_cas_n,
+    output wire        sdram_we_n,
+    output wire [1:0]  sdram_ba,
+    output wire [12:0] sdram_a,
+    output wire        sdram_ldqm,
+    output wire        sdram_udqm,
+    inout  wire [15:0] sdram_dq
+);
+    localparam AW = 9;
+
+    // ---------------------------------------------------------------- clocks and resets
+    wire clk, pclk, pll_locked;
+
+    sys_pll #(
+        .MULT        (2),
+        .C1_USED     ("PORT_USED"),
+        .C1_MULT     (3),
+        .E0_USED     ("PORT_USED"),
+        .E0_PHASE_PS ("11640")
+    ) pll (
+        .inclk0 (clk_21m),
+        .c0     (clk),
+        .c1     (pclk),
+        .e0     (sdram_clk),
+        .locked (pll_locked)
+    );
+
+    wire      arst_n = pll_locked & fnr_n;
+    reg [1:0] rst_pipe;
+    always @(posedge clk or negedge arst_n)
+        if (!arst_n) rst_pipe <= 2'b11;
+        else         rst_pipe <= {rst_pipe[0], 1'b0};
+    wire rst = rst_pipe[1];
+
+    reg [1:0] prst_pipe;
+    always @(posedge pclk or negedge arst_n)
+        if (!arst_n) prst_pipe <= 2'b11;
+        else         prst_pipe <= {prst_pipe[0], 1'b0};
+    wire prst = prst_pipe[1];
+
+    reg        cpu_run, cpu_turbo;
+    reg [7:0]  cpu_ccdiv;
+    wire       cpu_rst = rst || !cpu_run;
+
+    // 1.193182 MHz PIT tick: 42.95 MHz / 36
+    reg [5:0] tdiv;
+    reg       tick_pit;
+    always @(posedge clk) begin
+        tick_pit <= (tdiv == 6'd35);
+        tdiv     <= (rst || tdiv == 6'd35) ? 6'd0 : tdiv + 6'd1;
+    end
+
+    // ---------------------------------------------------------------- link
+    wire [15:0] div;
+    wire [7:0]  rx_data;
+    wire        rx_valid, rx_ferr;
+
+    uart_rx urx (.clk (clk), .rst (rst), .div (div), .rxd (esp_rxd), .data (rx_data),
+                 .valid (rx_valid), .ferr (rx_ferr));
+
+    wire       ut_valid, ut_ready, ut_busy;
+    wire [7:0] ut_data;
+
+    uart_tx utx (.clk (clk), .rst (rst), .div (div), .in_data (ut_data), .in_valid (ut_valid),
+                 .in_ready (ut_ready), .txd (esp_txd), .busy (ut_busy));
+
+    wire          busy, buf_we, frame_ok, frame_bad;
+    wire [AW-1:0] buf_waddr, buf_raddr;
+    wire [7:0]    buf_wdata;
+    reg  [7:0]    buf_rdata;
+    wire [AW:0]   frame_len;
+
+    link_rx #(.AW(AW), .MIN_LEN(4)) lrx (
+        .clk (clk), .rst (rst), .in_valid (rx_valid), .in_data (rx_data), .busy (busy),
+        .buf_we (buf_we), .buf_waddr (buf_waddr), .buf_wdata (buf_wdata),
+        .frame_ok (frame_ok), .frame_bad (frame_bad), .frame_len (frame_len)
+    );
+
+    reg [7:0] frame_buf [0:(1<<AW)-1];
+    always @(posedge clk) begin
+        if (buf_we) frame_buf[buf_waddr] <= buf_wdata;
+        buf_rdata <= frame_buf[buf_raddr];
+    end
+
+    wire       tx_valid, tx_last, tx_ready, tx_idle;
+    wire [7:0] tx_data;
+
+    link_tx ltx (.clk (clk), .rst (rst), .in_valid (tx_valid), .in_data (tx_data),
+                 .in_last (tx_last), .in_ready (tx_ready), .out_valid (ut_valid),
+                 .out_data (ut_data), .out_ready (ut_ready), .idle (tx_idle));
+
+    // ---------------------------------------------------------------- COM1 <-> channel 1
+    wire       com_tx_valid, com_rx_ready, ctx_pop;
+    wire [7:0] com_tx_data;
+    wire       crx_valid;
+    wire [7:0] crx_data;
+
+    (* ramstyle = "logic" *) reg [7:0] ctxq [0:15];
+    reg [3:0] ctx_w, ctx_r;
+    reg [4:0] ctx_n;
+    wire      ctx_push = com_tx_valid && ctx_n != 5'd16;
+    always @(posedge clk) begin
+        if (rst) begin
+            ctx_w <= 4'd0; ctx_r <= 4'd0; ctx_n <= 5'd0;
+        end else begin
+            if (ctx_push) begin ctxq[ctx_w] <= com_tx_data; ctx_w <= ctx_w + 4'd1; end
+            if (ctx_pop) ctx_r <= ctx_r + 4'd1;
+            case ({ctx_push, ctx_pop})
+                2'b10: ctx_n <= ctx_n + 5'd1;
+                2'b01: ctx_n <= ctx_n - 5'd1;
+                default: ;
+            endcase
+        end
+    end
+
+    // ---------------------------------------------------------------- bridge
+    wire        b_mreq, b_mwe, b_mack, mready, trial;
+    wire [7:0]  b_mspace;
+    wire [23:0] b_maddr;
+    wire [15:0] b_mwdata;
+    wire [1:0]  b_mbe;
+    wire [7:0]  spi_div, spi_tx, spi_rx;
+    wire        spi_cs, spi_start, spi_done, spi_busy;
+    wire [15:0] mrdata;
+
+    spi_master spi (.clk (clk), .rst_n (~rst), .clk_div (spi_div), .start (spi_start),
+                    .tx (spi_tx), .rx (spi_rx), .busy (spi_busy), .done (spi_done),
+                    .sclk (sd_clk), .mosi (sd_mosi), .miso (sd_miso));
+    assign sd_cs_n = ~spi_cs;
+
+    bridge #(.AW(AW), .DESIGN_ID(8'd2)) br (
+        .clk (clk), .rst (rst), .frame_ok (frame_ok), .frame_len (frame_len), .busy (busy),
+        .buf_raddr (buf_raddr), .buf_rdata (buf_rdata),
+        .tx_valid (tx_valid), .tx_data (tx_data), .tx_last (tx_last), .tx_ready (tx_ready),
+        .tx_idle (tx_idle), .uart_busy (ut_busy), .div (div), .trial (trial),
+        .mreq (b_mreq), .mwe (b_mwe), .mspace (b_mspace), .maddr (b_maddr), .mwdata (b_mwdata),
+        .mbe (b_mbe), .mack (b_mack), .mrdata (mrdata), .mready (mready),
+        .spi_div (spi_div), .spi_cs (spi_cs), .spi_start (spi_start), .spi_tx (spi_tx),
+        .spi_rx (spi_rx), .spi_done (spi_done), .spi_busy (spi_busy),
+        .com_tx_valid (ctx_n != 5'd0), .com_tx_data (ctxq[ctx_r]), .com_tx_n (ctx_n),
+        .com_tx_pop (ctx_pop), .com_rx_valid (crx_valid), .com_rx_data (crx_data),
+        .com_rx_ready (com_rx_ready)
+    );
+
+    // ---------------------------------------------------------------- keyboard
+    wire [7:0] kb_byte;
+    wire       kb_valid;
+
+    ps2_rx kbd (.clk (clk), .rst_n (~rst), .ps2_clk_raw (ps2_clk), .ps2_data_raw (ps2_data),
+                .data (kb_byte), .data_valid (kb_valid));
+
+    wire       x1_valid, x1_ready;
+    wire [7:0] x1_data;
+    kbd_xlat xl (.clk (clk), .rst (cpu_rst), .in_valid (kb_valid), .in_data (kb_byte),
+                 .out_valid (x1_valid), .out_data (x1_data), .out_ready (x1_ready));
+
+    // ---------------------------------------------------------------- the PC
+    wire        c_mreq, c_mwe, c_mack;
+    wire [7:0]  c_mspace;
+    wire [23:0] c_maddr;
+    wire [15:0] c_mwdata;
+    wire [1:0]  c_mbe;
+    wire [10:0] crt_start, crt_cursor;
+    wire [5:0]  crt_cs;
+    wire [3:0]  crt_ce;
+    wire [1:0]  crt_ctl;
+    wire        spk;
+    wire [7:0]  xt_post;
+    wire [15:0] cpu_cs, cpu_ip;
+    wire        ld_req;
+    wire [7:0]  ld_cmd, ld_count;
+    wire [31:0] ld_lba;
+    wire [19:0] ld_addr;
+    reg         ld_done, ld_err;
+    reg  [1:0]  vbl_s, blk_s;
+    wire        st_vblank, st_blank;
+    always @(posedge clk) begin
+        vbl_s <= {vbl_s[0], st_vblank};
+        blk_s <= {blk_s[0], st_blank};
+    end
+
+    xt_core pc (
+        .clk (clk), .rst (cpu_rst), .tick_pit (tick_pit), .turbo (cpu_turbo), .cc_div (cpu_ccdiv),
+        .m_req (c_mreq), .m_we (c_mwe), .m_space (c_mspace), .m_addr (c_maddr),
+        .m_wdata (c_mwdata), .m_be (c_mbe), .m_ack (c_mack), .m_rdata (mrdata),
+        .kb_valid (x1_valid), .kb_code (x1_data), .kb_ready (x1_ready), .spk (spk),
+        .com_tx_valid (com_tx_valid), .com_tx_data (com_tx_data), .com_tx_ready (ctx_n != 5'd16),
+        .com_rx_valid (crx_valid), .com_rx_data (crx_data), .com_rx_ready (com_rx_ready),
+        .crt_start (crt_start), .crt_cursor (crt_cursor), .crt_cur_start (crt_cs),
+        .crt_cur_end (crt_ce), .crt_ctl (crt_ctl), .vid_vblank (vbl_s[1]), .vid_blank (blk_s[1]),
+        .ld_req (ld_req), .ld_cmd (ld_cmd), .ld_lba (ld_lba), .ld_count (ld_count),
+        .ld_addr (ld_addr), .ld_done (ld_done), .ld_err (ld_err),
+        .dev_cs (), .dev_a (), .dev_wr (), .dev_rd (), .dev_din (), .dev_dout (8'hFF),
+        .irq_ext (6'd0), .post (xt_post), .cpu_halted_dbg (), .dbg_cs (cpu_cs), .dbg_ip (cpu_ip)
+    );
+
+    assign dac_l = spk ? 6'h24 : 6'h1C;
+    assign dac_r = dac_l;
+
+    // ---------------------------------------------------------------- memory arbiter
+    // Two masters with the same hold-until-ack protocol; the one not served last wins a tie.
+    localparam G_NONE = 2'd0, G_CPU = 2'd1, G_BR = 2'd2;
+    reg  [1:0] grant;
+    reg        last_cpu;
+    wire       mack;
+    always @(posedge clk) begin
+        if (rst) begin
+            grant <= G_NONE; last_cpu <= 1'b0;
+        end else case (grant)
+            G_NONE:
+                if (c_mreq && (!b_mreq || !last_cpu)) begin grant <= G_CPU; last_cpu <= 1'b1; end
+                else if (b_mreq)                      begin grant <= G_BR;  last_cpu <= 1'b0; end
+            default:
+                if (mack) grant <= G_NONE;
+        endcase
+    end
+    wire        use_cpu = (grant == G_CPU);
+    wire        mreq    = use_cpu ? c_mreq : (grant == G_BR) ? b_mreq : 1'b0;
+    wire        mwe     = use_cpu ? c_mwe    : b_mwe;
+    wire [7:0]  mspace  = use_cpu ? c_mspace : b_mspace;
+    wire [23:0] maddr   = use_cpu ? c_maddr  : b_maddr;
+    wire [15:0] mwdata  = use_cpu ? c_mwdata : b_mwdata;
+    wire [1:0]  mbe     = use_cpu ? c_mbe    : b_mbe;
+    assign c_mack = mack && use_cpu;
+    assign b_mack = mack && (grant == G_BR);
+
+    // ---------------------------------------------------------------- SDRAM
+    wire        sel_sd = (mspace == 8'd0);
+    wire        sd_ack;
+    wire [15:0] sd_rdata;
+
+    sdram #(.INIT_CYCLES(SDRAM_INIT)) mem (
+        .clk (clk), .rst (rst), .req (mreq && sel_sd), .we (mwe), .addr (maddr), .wdata (mwdata),
+        .be (mbe), .ack (sd_ack), .rdata (sd_rdata), .ready (mready),
+        .sdram_cke (sdram_cke), .sdram_cs_n (sdram_cs_n), .sdram_ras_n (sdram_ras_n),
+        .sdram_cas_n (sdram_cas_n), .sdram_we_n (sdram_we_n), .sdram_ba (sdram_ba),
+        .sdram_a (sdram_a), .sdram_dqm ({sdram_udqm, sdram_ldqm}), .sdram_dq (sdram_dq)
+    );
+
+    // ---------------------------------------------------------------- VRAM, video and board registers
+    reg         l_busy, l_ack;
+    reg  [15:0] l_rdata;
+    wire        l_go = mreq && !sel_sd && !l_busy && !l_ack;
+    wire [15:0] vram_a_q, vram_b_q;
+    wire [10:0] vram_b_addr;
+
+    vram vr (.clka (clk), .addra (maddr[10:0]), .dina (mwdata),
+             .wea ((l_go && mwe && mspace == 8'd1) ? mbe : 2'b00), .douta (vram_a_q),
+             .clkb (pclk), .addrb (vram_b_addr), .doutb (vram_b_q));
+
+    // keyboard capture FIFO for the host (raw set 2), as in the probe
+    (* ramstyle = "logic" *) reg [7:0] kb_mem [0:15];
+    reg [3:0] kb_w, kb_r;
+    reg [4:0] kb_n;
+    reg [7:0] kb_drops;
+    reg [8:0] kb_hold;
+    wire      kb_pop = l_go && !mwe && mspace == 8'd3 && maddr[7] && mbe[0];
+
+    reg [7:0] led_val, post_host;
+    reg [1:0] led_mode;
+    reg [7:0] dip_s0, dip_s;
+    always @(posedge clk) begin dip_s0 <= dip; dip_s <= dip_s0; end
+    wire [7:0] post = cpu_run ? xt_post : post_host;
+
+    // Board registers (space 3), word index maddr[7:0] (byte offset = 2 x word):
+    //   0: LED value, LED mode   1: DIP (r), POST   2: kbd waiting, kbd dropped
+    //   4: CPU control (bit 0 run, bit 1 turbo), cc_div
+    //   8: link disk: status (r: bit 0 request; w: bit 0 done, bit 1 error), command
+    //   9-10: LBA   11: count   12-13: buffer address (20 bits)
+    //   14: CPU CS   15: CPU IP (the prefetch pointer: a few bytes ahead), for debugging
+    //   0x80+: keyboard pops
+    reg [15:0] b_rd;
+    always @* begin
+        if (maddr[7])
+            b_rd = {7'd0, kb_hold[8], kb_hold[7:0]};
+        else case (maddr[3:0])
+            4'd0:  b_rd = {6'd0, led_mode, led_val};
+            4'd1:  b_rd = {post, dip_s};
+            4'd2:  b_rd = {kb_drops, 3'd0, kb_n};
+            4'd4:  b_rd = {cpu_ccdiv, 6'd0, cpu_turbo, cpu_run};
+            4'd8:  b_rd = {ld_cmd, 7'd0, ld_req};
+            4'd9:  b_rd = ld_lba[15:0];
+            4'd10: b_rd = ld_lba[31:16];
+            4'd11: b_rd = {8'd0, ld_count};
+            4'd12: b_rd = ld_addr[15:0];
+            4'd13: b_rd = {12'd0, ld_addr[19:16]};
+            4'd14: b_rd = cpu_cs;
+            4'd15: b_rd = cpu_ip;
+            default: b_rd = 16'h0000;
+        endcase
+    end
+
+    always @(posedge clk) begin
+        ld_done <= 1'b0;
+        if (rst) begin
+            kb_w <= 4'd0; kb_r <= 4'd0; kb_n <= 5'd0; kb_drops <= 8'd0; kb_hold <= 9'd0;
+            led_val <= 8'd0; led_mode <= 2'd0; post_host <= 8'd0;
+            cpu_run <= 1'b0; cpu_turbo <= 1'b1; cpu_ccdiv <= 8'd6; ld_err <= 1'b0;
+        end else begin
+            if (kb_pop)
+                kb_hold <= (kb_n != 5'd0) ? {1'b1, kb_mem[kb_r]} : 9'd0;
+            if (kb_valid && kb_n != 5'd16) begin
+                kb_mem[kb_w] <= kb_byte;
+                kb_w <= kb_w + 4'd1;
+            end else if (kb_valid)
+                kb_drops <= kb_drops + 8'd1;
+            if (kb_pop && kb_n != 5'd0)
+                kb_r <= kb_r + 4'd1;
+            case ({kb_valid && kb_n != 5'd16, kb_pop && kb_n != 5'd0})
+                2'b10: kb_n <= kb_n + 5'd1;
+                2'b01: kb_n <= kb_n - 5'd1;
+                default: ;
+            endcase
+            if (l_go && mwe && mspace == 8'd3 && !maddr[7]) case (maddr[3:0])
+                4'd0: begin
+                    if (mbe[0]) led_val  <= mwdata[7:0];
+                    if (mbe[1]) led_mode <= mwdata[9:8];
+                end
+                4'd1: if (mbe[1]) post_host <= mwdata[15:8];
+                4'd2: if (mbe[1]) kb_drops <= 8'd0;
+                4'd4: begin
+                    if (mbe[0]) begin cpu_run <= mwdata[0]; cpu_turbo <= mwdata[1]; end
+                    if (mbe[1]) cpu_ccdiv <= (mwdata[15:8] == 8'd0) ? 8'd1 : mwdata[15:8];
+                end
+                4'd8: if (mbe[0] && mwdata[0]) begin ld_done <= 1'b1; ld_err <= mwdata[1]; end
+                default: ;
+            endcase
+        end
+    end
+
+    // video registers (space 2), used while the CPU is held
+    reg [10:0] v_start, v_cursor;
+    reg [5:0]  v_cs;
+    reg [3:0]  v_ce;
+    reg [1:0]  v_ctl;
+    reg [15:0] v_rd;
+    always @* begin
+        case (maddr[1:0])
+            2'd0: v_rd = {5'd0, v_start};
+            2'd1: v_rd = {5'd0, v_cursor};
+            2'd2: v_rd = {4'd0, v_ce, 2'b00, v_cs};
+            default: v_rd = {14'd0, v_ctl};
+        endcase
+    end
+
+    always @(posedge clk) begin
+        l_ack <= 1'b0;
+        if (rst) begin
+            l_busy <= 1'b0; v_start <= 11'd0; v_cursor <= 11'h7FF; v_cs <= 6'd14; v_ce <= 4'd15;
+            v_ctl <= 2'b11; l_rdata <= 16'h0000;
+        end else if (l_go) begin
+            l_busy <= 1'b1;
+            if (mwe && mspace == 8'd2) case (maddr[1:0])
+                2'd0: begin
+                    if (mbe[0]) v_start[7:0]  <= mwdata[7:0];
+                    if (mbe[1]) v_start[10:8] <= mwdata[10:8];
+                end
+                2'd1: begin
+                    if (mbe[0]) v_cursor[7:0]  <= mwdata[7:0];
+                    if (mbe[1]) v_cursor[10:8] <= mwdata[10:8];
+                end
+                2'd2: begin
+                    if (mbe[0]) v_cs <= mwdata[5:0];
+                    if (mbe[1]) v_ce <= mwdata[11:8];
+                end
+                default: if (mbe[0]) v_ctl <= mwdata[1:0];
+            endcase
+        end else if (l_busy) begin
+            l_busy  <= 1'b0;
+            l_ack   <= 1'b1;
+            l_rdata <= (mspace == 8'd1) ? vram_a_q :
+                       (mspace == 8'd2) ? v_rd :
+                       (mspace == 8'd3) ? b_rd : 16'hFFFF;
+        end
+    end
+
+    assign mack   = sd_ack | l_ack;
+    assign mrdata = l_ack ? l_rdata : sd_rdata;
+
+    cga_text vid (
+        .pclk          (pclk),
+        .prst          (prst),
+        .reg_start     (cpu_run ? crt_start  : v_start),
+        .reg_cursor    (cpu_run ? crt_cursor : v_cursor),
+        .reg_cur_start (cpu_run ? {crt_cs[5], crt_cs[3:0]} : {v_cs[5], v_cs[3:0]}),
+        .reg_cur_end   (cpu_run ? crt_ce : v_ce),
+        .reg_blink     (cpu_run ? crt_ctl[0] : v_ctl[0]),
+        .reg_enable    (cpu_run ? crt_ctl[1] : v_ctl[1]),
+        .vram_addr     (vram_b_addr),
+        .vram_data     (vram_b_q),
+        .r (vga_r), .g (vga_g), .b (vga_b), .hsync (vga_hs), .vsync (vga_vs),
+        .st_vblank     (st_vblank),
+        .st_blank      (st_blank)
+    );
+
+    // ---------------------------------------------------------------- LEDs
+    reg [25:0] beat;
+    reg        rx_seen, tx_seen, rx_led, tx_led, bad_seen, kb_seen, kb_led;
+    always @(posedge clk) begin
+        if (rst) begin
+            beat <= 26'd0; rx_seen <= 1'b0; tx_seen <= 1'b0; rx_led <= 1'b0; tx_led <= 1'b0;
+            bad_seen <= 1'b0; kb_seen <= 1'b0; kb_led <= 1'b0;
+        end else begin
+            beat <= beat + 26'd1;
+            if (frame_ok) rx_seen <= 1'b1;
+            if (tx_last && tx_valid && tx_ready) tx_seen <= 1'b1;
+            if (frame_bad) bad_seen <= 1'b1;
+            if (kb_valid) kb_seen <= 1'b1;
+            if (&beat[21:0]) begin
+                rx_led <= rx_seen; tx_led <= tx_seen; kb_led <= kb_seen;
+                rx_seen <= 1'b0; tx_seen <= 1'b0; kb_seen <= 1'b0;
+            end
+        end
+    end
+
+    wire [7:0] status_leds = {cpu_run, ld_req, kb_led, trial, bad_seen, tx_led, rx_led, mready};
+    assign led  = (led_mode == 2'd1) ? post : (led_mode == 2'd2) ? led_val : status_leds;
+    assign led9 = beat[25];
+endmodule

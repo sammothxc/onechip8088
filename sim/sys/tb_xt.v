@@ -66,7 +66,7 @@ module tb_xt;
         .ld_req (ld_req), .ld_cmd (ld_cmd), .ld_lba (ld_lba), .ld_count (ld_count),
         .ld_addr (ld_addr), .ld_done (ld_done), .ld_err (ld_err),
         .dev_cs (), .dev_a (), .dev_wr (), .dev_rd (), .dev_din (), .dev_dout (8'hFF),
-        .irq_ext (6'd0), .post (post), .cpu_halted_dbg ()
+        .irq_ext (6'd0), .post (post), .cpu_halted_dbg (), .dbg_cs (), .dbg_ip ()
     );
 
     // ---------------------------------------------------------------- memory

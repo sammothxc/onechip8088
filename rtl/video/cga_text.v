@@ -37,7 +37,10 @@ module cga_text (
     output reg  [5:0]  g,
     output reg  [5:0]  b,
     output reg         hsync,
-    output reg         vsync
+    output reg         vsync,
+
+    output reg         st_vblank,           // for CGA status port 3DAh (pixel clock domain):
+    output reg         st_blank             //   vertical blank; outside the 640x400 text area
 );
     localparam X0 = 192, Y0 = 184, W = 640, H = 400;
 
@@ -83,6 +86,13 @@ module cga_text (
     end
     wire cur_phase   = frame[3];
     wire blink_phase = frame[4];
+
+    // ---- CGA status: "display enable inactive" is approximated by being outside the text area,
+    // the window where a real CGA lets software touch VRAM without snow.
+    always @(posedge pclk) begin
+        st_vblank <= (t_y >= Y0 + H);
+        st_blank  <= !((t_x >= X0) && (t_x < X0 + W) && (t_y >= Y0) && (t_y < Y0 + H));
+    end
 
     // ---- stage A
     wire [10:0] dx = t_x - X0;

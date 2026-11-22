@@ -34,6 +34,8 @@ module tb_sst;
 
     reg [7:0] mem [0:(1<<20)-1];
     integer wait_n = 0;
+    integer wait_mask = 1;                      // +waits=N: random 0..N extra cycles per access
+    initial if ($value$plusargs("waits=%d", wait_mask)) ;
     // Every address a test loads or writes, so it can go back to 90h afterwards: the suite
     // assumes untouched memory reads as NOP, and our prefetch runs further than the real CPU's.
     integer touched [0:65535];
@@ -49,11 +51,17 @@ module tb_sst;
                     if (n_touched < 65536) begin touched[n_touched] = addr; n_touched = n_touched + 1; end
                 end
                 else           rdata <= mem[addr];
-                wait_n = $random & 1;
+                wait_n = $random & wait_mask;
             end else
                 wait_n = wait_n - 1;
         end
     end
+
+    // +bustrace: print every bus transfer
+    always @(posedge clk)
+        if ($test$plusargs("bustrace") && req && ack_r)
+            $display("  bus %s %s %05h %02h", io ? "io " : "mem", we ? "W" : "R", addr,
+                     we ? wdata : rdata);
 
     // ---- dispatch detection: the microcode jump to the opcode table ({1, PFQ_TOP_BYTE})
     wire       dispatch = !rst && !cpu.eu.eu_stall_pipeline && cpu.eu.eu_opcode_type == 3'h1 &&

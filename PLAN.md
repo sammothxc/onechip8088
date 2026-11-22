@@ -346,6 +346,15 @@ Each milestone ends on real hardware.
   - Open: the user's bleeding-edge kernel (same partition) hangs in `get_free_buffer` after
     `hda:(0,64512)` on our machine but boots in QEMU. To be investigated.
 
+**M3 status 2026-11-22: ELKS 0.9.2 boots on the real OneChipBook and accepts logins from its
+keyboard.**
+- `rtl/soc.v` (`quartus/soc`): 5,740 LEs, 50 M4K, timing met at 42.95 MHz.
+- `host/ocb.py boot` loads the BIOS and ROM, releases the CPU, serves the link disk and bridges
+  COM1. `ocb.py serve` keeps a running PC served. The boot took 268 disk requests.
+- Key bug fixed on the way: `biu_sync` let a code prefetch overwrite `BIU_RETURN_DATA` before the
+  EU read it, so any memory latency or contention corrupted data loads. `tb_sst` now accepts
+  `+waits=N` and passes the same at 0-31 wait states.
+
 **M3: 8088 on hardware.**
 - The same RTL on the board. The BIOS is uploaded over Wi-Fi and ELKS boots from the host image.
 - *Exit:* an ELKS prompt on the LCD and on the COM1 PTY.

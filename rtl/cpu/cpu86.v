@@ -26,8 +26,13 @@ module cpu86 (
     output wire        bus_second,
     output wire [7:0]  bus_wdata,
     input  wire        bus_ack,
-    input  wire [7:0]  bus_rdata
+    input  wire [7:0]  bus_rdata,
+
+    output wire [15:0] dbg_cs,              // CS and the prefetch pointer (IP a few bytes ahead)
+    output wire [15:0] dbg_ip
 );
+    assign dbg_cs = biu_cs;
+    assign dbg_ip = pfq_addr_out;
     wire [15:0] eu_biu_command, eu_biu_dataout, eu_register_r3;
     wire        eu_prefix_lock, eu_flag_i;
     wire        biu_done, biu_clk_counter_zero, biu_nmi_caught, biu_nmi_debounce, biu_intr;

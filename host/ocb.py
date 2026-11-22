@@ -18,6 +18,10 @@
   ocb.py board                        DIP switches, POST code, LED mode, keyboard FIFO
   ocb.py leds VALUE|status|post       drive the 8 LEDs from VALUE, or back to status / POST code
   ocb.py post VALUE                   set the POST code (the CPU will own it via port 80h)
+  ocb.py boot [--disk IMG] [--baud B] load the BIOS and link-disk ROM, start the 8088, serve its
+                                      disk from IMG and bridge COM1 to this terminal (soc bitstream)
+  ocb.py serve [--disk IMG]           keep serving a running 8088 (disk + COM1), no reload
+  ocb.py cpu stop|run|where           hold or release the 8088, or sample its CS:IP
   ocb.py sdinfo                       initialize the SD card; type, capacity, CID
   ocb.py sdread LBA [-n N] [-o FILE]  read sectors (hex dump, or to a file)
   ocb.py sdtest [--lba L] [-n N]      write test patterns to N sectors, verify, restore the
@@ -111,6 +115,7 @@ class Bridge:
         self.tag = random.randrange(256)
         self.baud = BOOT_BAUD
         self.clk = FPGA_CLK_DEFAULT
+        self.on_frame = None                    # called with frames that aren't our answers
 
     # -------------------------------------------------------------- framing
     def _frames(self, deadline):
@@ -150,15 +155,29 @@ class Bridge:
             req = bytes([0, op, self.tag]) + args
             self.sock.sendall(slip(req + struct.pack(">H", crc16(req))))
             for f in self._frames(time.monotonic() + timeout):
-                if f[0] == 0 and f[1] == (op | 0x80) and f[2] == self.tag:
+                if len(f) >= 4 and f[0] == 0 and f[1] == (op | 0x80) and f[2] == self.tag:
                     if f[3] != 0:
                         raise BridgeError(f"op {op}: {STATUS.get(f[3], f[3])}")
                     return f[4:]
+                if self.on_frame:
+                    self.on_frame(f)
         raise BridgeError(f"op {op}: no response after {tries} tries")
 
+    def poll(self, timeout=0.0):
+        """Deliver unsolicited frames (COM1 output) that have arrived."""
+        for f in self._frames(time.monotonic() + timeout):
+            if self.on_frame:
+                self.on_frame(f)
+
+    def com_send(self, data):
+        for i in range(0, len(data), 64):
+            chunk = b"\x01" + data[i:i + 64]
+            self.sock.sendall(slip(chunk + struct.pack(">H", crc16(chunk))))
+
     def drain(self, quiet=0.2):
-        for _ in self._frames(time.monotonic() + quiet):
-            pass
+        for f in self._frames(time.monotonic() + quiet):
+            if self.on_frame and f[:1] == b"\x01":
+                self.on_frame(f)
         self.rx.clear()
         self.frame.clear()
 
@@ -404,6 +423,96 @@ def set_baud(br, esp, target):
     return False
 
 
+# ------------------------------------------------------------------ booting the PC
+def print_screen(br, title=""):
+    start = struct.unpack("<H", br.read(VREGS, 2))[0] & 0x7FF
+    cells = br.read(VRAM, 4096)
+    print(f"---- screen {title}")
+    for r in range(ROWS):
+        row = bytes(cells[((start + r * COLS + c) & 0x7FF) * 2] for c in range(COLS))
+        print(row.decode("cp437").translate({i: "." for i in range(32)}).rstrip())
+    sys.stdout.flush()
+
+
+LD_REG = BOARD + 0x10           # link-disk server registers (see rtl/soc.v)
+
+
+def boot(br, a):
+    info = br.ping()
+    if info["design"] != 2:
+        sys.exit(f"the loaded bitstream is design {info['design']}, not the SoC (2)")
+    disk = open(a.disk, "r+b")
+    disk_size = os.path.getsize(a.disk)
+    if a.baud:
+        set_baud(br, Esp(br.ip, os.environ.get("ONECHIP_OTA_PASS")), a.baud)
+    if a.cmd == "serve":
+        print(f"serving {a.disk} ({disk_size // 512} sectors) to the running 8088. COM1 below; Ctrl-] quits.\n")
+        return serve(br, a, disk, disk_size)
+    bios = open(a.bios, "rb").read()
+    rom = open(a.rom, "rb").read()
+    assert len(bios) == 16384 and rom[:2] == b"\x55\xAA", "build fw/ first (fw/build_bios.sh, nasm)"
+    br.write(BOARD + 8, b"\x02")                    # hold the CPU
+    print(f"loading BIOS ({len(bios)} bytes) at FC000 and link-disk ROM ({len(rom)}) at C8000")
+    br.write(0xFC000, bios)
+    br.write(0xC8000, rom)
+    for blk in range(0xC0000, 0xF4000, 0x800):     # no stale ROM signatures for the BIOS scan
+        if blk != 0xC8000:
+            br.write(blk, b"\x00\x00")
+    ctl = 0x01 | (0x02 if a.cc == 0 else 0)
+    br.write(BOARD + 8, bytes([ctl, a.cc or 6]))
+    print(f"8088 running ({'turbo' if a.cc == 0 else f'cc_div {a.cc}'}); serving {a.disk} "
+          f"({disk_size // 512} sectors). COM1 below; Ctrl-] quits.\n")
+    serve(br, a, disk, disk_size)
+
+
+def serve(br, a, disk, disk_size):
+
+    out = sys.stdout.buffer
+    def on_frame(f):
+        if f[:1] == b"\x01":
+            out.write(f[1:]); out.flush()
+    br.on_frame = on_frame
+
+    import select, termios, tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd) if os.isatty(fd) else None
+    if old:
+        tty.setraw(fd)
+    reqs = 0
+    t0 = time.monotonic()
+    t_screen = t0 + a.screen_every if a.screen_every else None
+    try:
+        while not a.seconds or time.monotonic() - t0 < a.seconds:
+            if t_screen and time.monotonic() >= t_screen:
+                t_screen += a.screen_every
+                print_screen(br, f"t={time.monotonic() - t0:.0f}s, {reqs} disk requests, POST {br.read(BOARD + 3, 1)[0]:02x}")
+            r = br.read(LD_REG, 12)
+            if r[0] & 1:
+                cmd, lba = r[1], struct.unpack("<I", r[2:6])[0]
+                count, addr = r[6], (r[8] | r[9] << 8 | (r[10] & 0x0F) << 16)
+                n = count * 512
+                ok = lba * 512 + n <= disk_size
+                if ok and cmd == 2:
+                    disk.seek(lba * 512)
+                    br.write(addr, disk.read(n))
+                elif ok and cmd == 3:
+                    data = br.read(addr, n)
+                    disk.seek(lba * 512); disk.write(data); disk.flush()
+                br.write(LD_REG, bytes([0x01 if ok else 0x03]))
+                reqs += 1
+                continue                                 # requests come in bursts
+            if old and select.select([fd], [], [], 0)[0]:
+                keys = os.read(fd, 64)
+                if b"\x1d" in keys:                   # Ctrl-]
+                    break
+                br.com_send(keys.replace(b"\n", b"\r"))
+            br.poll(0.01)
+    finally:
+        if old:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        print(f"\n[{reqs} disk requests served; the 8088 keeps running]")
+
+
 # ------------------------------------------------------------------ CLI
 def num(s):
     return int(s, 0)
@@ -440,6 +549,23 @@ def main():
     p.add_argument("string"); p.add_argument("--attr", type=num, default=0x07)
     p = sub.add_parser("cls"); p.add_argument("--attr", type=num, default=0x07)
     p = sub.add_parser("keys"); p.add_argument("--seconds", type=float, default=0)
+    p = sub.add_parser("cpu"); p.add_argument("action", choices=["stop", "run", "where"])
+    here = os.path.dirname(os.path.abspath(__file__))
+    p = sub.add_parser("boot")
+    p.add_argument("--disk", default=os.path.expanduser(
+        "~/.cache/onechip8088/elks/v0.9.2/hd32mbr-minix.img"))
+    p.add_argument("--bios", default=os.path.join(here, "../fw/build/bios.bin"))
+    p.add_argument("--rom", default=os.path.join(here, "../fw/build/linkdisk.bin"))
+    p.add_argument("--baud", type=int, default=0, help="switch the link first (e.g. 2000000)")
+    p.add_argument("--cc", type=int, default=0, help="8088-timing divider (0 = turbo)")
+    p.add_argument("--seconds", type=float, default=0, help="stop serving after this long")
+    p.add_argument("--screen-every", type=float, default=0, help="print the text screen every N s")
+    p = sub.add_parser("serve")
+    p.add_argument("--disk", default=os.path.expanduser(
+        "~/.cache/onechip8088/elks/v0.9.2/hd32mbr-minix.img"))
+    p.add_argument("--baud", type=int, default=0)
+    p.add_argument("--seconds", type=float, default=0)
+    p.add_argument("--screen-every", type=float, default=0)
     sub.add_parser("board")
     p = sub.add_parser("leds"); p.add_argument("value")
     p = sub.add_parser("post"); p.add_argument("value", type=num)
@@ -498,11 +624,7 @@ def main():
               f"write {a.n / (t1 - t0) / 1024:.1f} KiB/s, read {a.n / (t2 - t1) / 1024:.1f} KiB/s")
         sys.exit(0 if bad == 0 else 1)
     elif a.cmd == "screen":
-        start = struct.unpack("<H", br.read(VREGS, 2))[0] & 0x7FF
-        cells = br.read(VRAM, 4096)
-        for r in range(ROWS):
-            row = bytes(cells[((start + r * COLS + c) & 0x7FF) * 2] for c in range(COLS))
-            print(row.decode("cp437").translate({i: "." for i in range(32)}).rstrip())
+        print_screen(br)
     elif a.cmd == "text":
         raw = a.string.encode("latin-1", "backslashreplace").decode("unicode_escape")
         data = bytearray()
@@ -591,6 +713,19 @@ def main():
                 sys.exit(0 if ok and restored else 1)
         except SdError as e:
             sys.exit(f"SD: {e}")
+    elif a.cmd == "cpu":
+        if a.action == "where":
+            seen = {}
+            for _ in range(40):
+                cs, ip = struct.unpack("<HH", br.read(BOARD + 28, 4))
+                seen[(cs, ip)] = seen.get((cs, ip), 0) + 1
+            post = br.read(BOARD + 3, 1)[0]
+            print(f"POST {post:02x}; CS:IP samples (prefetch pointer):",
+                  ", ".join(f"{c:04x}:{i:04x} x{n}" for (c, i), n in sorted(seen.items())))
+        else:
+            br.write(BOARD + 8, bytes([0x03 if a.action == "run" else 0x02]))
+    elif a.cmd in ("boot", "serve"):
+        boot(br, a)
     elif a.cmd == "baud":
         esp = Esp(br.ip, os.environ.get("ONECHIP_OTA_PASS"))
         ok = set_baud(br, esp, a.rate)
