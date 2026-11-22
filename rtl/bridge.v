@@ -42,19 +42,29 @@ module bridge #(
     output reg  [1:0]    mbe,
     input  wire          mack,
     input  wire [15:0]   mrdata,
-    input  wire          mready
+    input  wire          mready,
+
+    output reg  [7:0]    spi_div,           // SCLK half-period in clocks
+    output reg           spi_cs,            // 1 = chip select asserted (SD CS# low)
+    output reg           spi_start,
+    output reg  [7:0]    spi_tx,
+    input  wire [7:0]    spi_rx,
+    input  wire          spi_done,
+    input  wire          spi_busy
 );
     localparam [7:0] OP_PING    = 8'h00;
     localparam [7:0] OP_READ    = 8'h01;
     localparam [7:0] OP_WRITE   = 8'h02;
     localparam [7:0] OP_MEMTEST = 8'h03;
     localparam [7:0] OP_BAUD    = 8'h04;
+    localparam [7:0] OP_SPI     = 8'h05;
 
     localparam [7:0] ST_OK       = 8'd0;
     localparam [7:0] ST_BADOP    = 8'd1;
     localparam [7:0] ST_BADLEN   = 8'd2;
     localparam [7:0] ST_BADARG   = 8'd3;
     localparam [7:0] ST_NOTREADY = 8'd4;
+    localparam [7:0] ST_TIMEOUT  = 8'd5;
 
     localparam [7:0] PROTO_VER = 8'd1;
     localparam HDR_BYTES = 13;              // chan, op, tag + up to 10 argument bytes
@@ -77,6 +87,13 @@ module bridge #(
     localparam B_MT_VW   = 5'd15;
     localparam B_MT_BODY = 5'd16;
     localparam B_BAUD    = 5'd17;
+    localparam B_SP_SKIP = 5'd18;
+    localparam B_SP_SKW  = 5'd19;
+    localparam B_SP_NEXT = 5'd20;
+    localparam B_SP_F1   = 5'd21;
+    localparam B_SP_F2   = 5'd22;
+    localparam B_SP_WAIT = 5'd23;
+    localparam B_SP_SEND = 5'd24;
 
     reg [4:0] state;
     assign busy = (state != B_IDLE);
@@ -96,6 +113,10 @@ module bridge #(
     wire [15:0] arg16a = hdr[8*(HDR_BYTES-3)-1 -: 16];     // bytes 3..4
     wire [15:0] arg16b = hdr[8*(HDR_BYTES-7)-1 -: 16];     // bytes 7..8
     wire [15:0] arg16c = hdr[8*(HDR_BYTES-11)-1 -: 16];    // bytes 11..12
+    wire [7:0]  sp_a_flags = hdr[8*(HDR_BYTES-3)-1 -: 8];  // SPI: byte 3
+    wire [7:0]  sp_a_skip  = hdr[8*(HDR_BYTES-4)-1 -: 8];  //      byte 4
+    wire [7:0]  sp_a_div   = hdr[8*(HDR_BYTES-5)-1 -: 8];  //      byte 5
+    wire [15:0] sp_a_count = hdr[8*(HDR_BYTES-6)-1 -: 16]; //      bytes 6..7
 
     // ---------------------------------------------------------------- response state
     reg [7:0]  r_op, r_tag, r_status;
@@ -118,6 +139,11 @@ module bridge #(
     reg [23:0] mt_first;
     reg [15:0] mt_exp, mt_got;
     wire [15:0] lfsr_next = {1'b0, lfsr[15:1]} ^ (lfsr[0] ? 16'hB400 : 16'h0000);
+
+    // SPI
+    reg [7:0]  sp_flags, sp_skipval, sp_rbyte;
+    reg [15:0] sp_count, sp_k, sp_tries;
+    reg [AW:0] sp_ntx;                      // tx bytes supplied in the request
 
     // BAUD
     reg [15:0] div_ok, div_new;
@@ -190,6 +216,11 @@ module bridge #(
                 tx_data  = m_addr[0] ? rword[15:8] : rword[7:0];    // little-endian, like x86
                 tx_last  = (rd_left == 16'd1);
             end
+            B_SP_SEND: begin
+                tx_valid = 1'b1;
+                tx_data  = sp_rbyte;
+                tx_last  = (sp_k == sp_count - 16'd1);
+            end
             B_MT_BODY: begin
                 tx_valid = 1'b1;
                 tx_data  = mt_byte(body_i, mt_errors, mt_first, mt_exp, mt_got);
@@ -230,7 +261,12 @@ module bridge #(
             maddr     <= 24'd0;
             mwdata    <= 16'd0;
             mbe       <= 2'b11;
+            spi_div   <= 8'd54;                 // ~400 kHz: safe for SD card init
+            spi_cs    <= 1'b0;
+            spi_start <= 1'b0;
+            spi_tx    <= 8'hFF;
         end else begin
+            spi_start <= 1'b0;
             // Baud trial: a good frame at the new rate commits it; silence reverts it.
             if (trial) begin
                 if (frame_ok) begin
@@ -322,6 +358,26 @@ module bridge #(
                             else begin
                                 div_new <= arg16a;
                                 respond(ST_OK, 1'b1, B_BAUD);
+                            end
+                        // SPI: flags (bit 0 CS during, bit 1 CS after, bit 2 skip mode),
+                        // skip value, clock divider, count (2), then tx bytes (padded with FF).
+                        OP_SPI:
+                            if (plen < 8) respond(ST_BADLEN, 1'b1, B_IDLE);
+                            else if (sp_a_div == 8'd0 || (sp_a_flags[2] && sp_a_count == 16'd0))
+                                respond(ST_BADARG, 1'b1, B_IDLE);
+                            else begin
+                                sp_flags   <= sp_a_flags;
+                                sp_skipval <= sp_a_skip;
+                                spi_div    <= sp_a_div;
+                                spi_cs     <= sp_a_flags[0];
+                                sp_count   <= sp_a_count;
+                                sp_ntx     <= plen - 4'd8;
+                                sp_k       <= 16'd0;
+                                sp_tries   <= 16'd0;
+                                if (sp_a_flags[2])
+                                    state <= B_SP_SKIP;
+                                else
+                                    respond(ST_OK, sp_a_count == 16'd0, B_SP_NEXT);
                             end
                         default:
                             respond(ST_BADOP, 1'b1, B_IDLE);
@@ -446,6 +502,64 @@ module bridge #(
                         body_i <= body_i + 4'd1;
                         if (body_i == 4'd11)
                             state <= B_IDLE;
+                    end
+
+                // ---- SPI. Skip mode clocks FF out until a byte != skip value arrives (65535
+                // tries), answers, then streams that byte and count-1 more. Otherwise byte k
+                // sends request byte 8+k (or FF past the end) and streams what came back.
+                B_SP_SKIP:
+                    if (!spi_busy && !spi_start) begin
+                        spi_tx    <= 8'hFF;
+                        spi_start <= 1'b1;
+                        state     <= B_SP_SKW;
+                    end
+                B_SP_SKW:
+                    if (spi_done) begin
+                        if (spi_rx != sp_skipval) begin
+                            sp_rbyte <= spi_rx;
+                            respond(ST_OK, 1'b0, B_SP_SEND);
+                        end else if (sp_tries == 16'hFFFF) begin
+                            spi_cs <= sp_flags[1];
+                            respond(ST_TIMEOUT, 1'b1, B_IDLE);
+                        end else begin
+                            sp_tries <= sp_tries + 16'd1;
+                            state    <= B_SP_SKIP;
+                        end
+                    end
+                B_SP_NEXT:
+                    if (sp_k == sp_count) begin
+                        spi_cs <= sp_flags[1];
+                        state  <= B_IDLE;
+                    end else if (sp_k < sp_ntx) begin
+                        buf_raddr <= sp_k[AW-1:0] + 4'd8;
+                        state     <= B_SP_F1;
+                    end else begin
+                        spi_tx <= 8'hFF;
+                        state  <= B_SP_F2;
+                    end
+                B_SP_F1: begin
+                    state <= B_SP_F2;
+                end
+                B_SP_F2:
+                    if (!spi_busy && !spi_start) begin
+                        if (sp_k < sp_ntx)
+                            spi_tx <= buf_rdata;
+                        spi_start <= 1'b1;
+                        state     <= B_SP_WAIT;
+                    end
+                B_SP_WAIT:
+                    if (spi_done) begin
+                        sp_rbyte <= spi_rx;
+                        state    <= B_SP_SEND;
+                    end
+                B_SP_SEND:
+                    if (fire) begin
+                        sp_k <= sp_k + 16'd1;
+                        if (sp_k == sp_count - 16'd1) begin
+                            spi_cs <= sp_flags[1];
+                            state  <= B_IDLE;
+                        end else
+                            state <= B_SP_NEXT;
                     end
 
                 // ---- BAUD: switch once the answer has left the UART

@@ -1,4 +1,4 @@
-# M1 probe: debug bridge + SDRAM controller + CGA text video (see rtl/probe.v).
+# M1 probe: debug bridge + SDRAM + CGA text video + SD over SPI (see rtl/probe.v).
 # Quartus II 11.0 (Build 157 Web Edition)
 
 set_global_assignment -name FAMILY Cyclone
@@ -29,6 +29,7 @@ set_global_assignment -name VERILOG_FILE ../../rtl/sdram.v
 set_global_assignment -name VERILOG_FILE ../../rtl/video/timing.v
 set_global_assignment -name VERILOG_FILE ../../rtl/video/vram.v
 set_global_assignment -name VERILOG_FILE ../../rtl/video/cga_text.v
+set_global_assignment -name VERILOG_FILE ../../rtl/spi_master.v
 set_global_assignment -name VERILOG_FILE ../../rtl/probe.v
 set_global_assignment -name SDC_FILE probe.sdc
 
@@ -107,6 +108,18 @@ set_location_assignment PIN_79 -to vga_b[2]
 set_location_assignment PIN_82 -to vga_b[3]
 set_location_assignment PIN_83 -to vga_b[4]
 set_location_assignment PIN_84 -to vga_b[5]
+
+# SD card, SPI mode (as onechipbook-dev/05-sdcard); pull-ups and drive as in the Apple II core
+set_location_assignment PIN_63 -to sd_clk
+set_location_assignment PIN_64 -to sd_mosi
+set_location_assignment PIN_62 -to sd_miso
+set_location_assignment PIN_65 -to sd_cs_n
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sd_miso
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sd_mosi
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sd_cs_n
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sd_clk
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sd_mosi
+set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sd_cs_n
 
 # SDRAM I/O: registers in the I/O cells for tight, repeatable timing; drive and pull-ups as in
 # the Apple II core.

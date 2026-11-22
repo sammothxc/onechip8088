@@ -317,7 +317,11 @@ Each milestone ends on real hardware.
   - VRAM is 4 KB in an explicit true-dual-port altsyncram. Inferred, Quartus duplicated it.
   - The power-up screen is a test card. The host writes it with `ocb.py text/cls`, and
     `ocb.py screen` reads it back.
-- Raw SD sector access over SPI.
+- Raw SD sector access over SPI. **Done 2026-11-22:**
+  - The bridge has a generic SPI op with a skip mode (`docs/link-protocol.md`). `SdCard` in
+    `host/ocb.py` runs the SPI-mode protocol: init, CSD/CID, read, write.
+  - The installed card is 1 GB SDSC v1 (Samsung). Write/verify/restore passes.
+  - Speed is 24 KiB/s read and 11 KiB/s write at 2 Mbaud, limited by round trips.
 - PS/2 capture, LEDs and DIP switches, the POST latch.
 - *Exit:* the host passes an SDRAM memtest, draws text on the LCD, reads SD sectors and sees keystrokes.
 

@@ -10,6 +10,7 @@
 //   8. BAUD to div 21 that the "ESP" never follows: revert after the trial timeout
 //   9. VRAM (space 1) and video registers (space 2): write, read back; the power-up test card
 //  10. pixels: cell 0 = 'A' white on blue, compared against the font bitmap on the VGA outputs
+//  11. SPI: bytes out/in with CS, skip mode (wait for a non-FF byte), skip timeout
 // Plus: the SDRAM model must report zero protocol or timing violations, and refresh must run.
 `timescale 1ns/1ps
 module tb_probe;
@@ -23,6 +24,8 @@ module tb_probe;
     wire led9;
     wire [5:0] vr, vg, vb;
     wire       vhs, vvs;
+    wire       sd_clk, sd_mosi, sd_cs_n;
+    reg        sd_miso = 1'b1;
 
     wire        s_clk, s_cke, s_cs_n, s_ras_n, s_cas_n, s_we_n, s_ldqm, s_udqm;
     wire [1:0]  s_ba;
@@ -33,6 +36,7 @@ module tb_probe;
         .clk_21m (clk), .fnr_n (fnr_n), .esp_txd (fpga_txd), .esp_rxd (host_txd),
         .led (led), .led9 (led9),
         .vga_r (vr), .vga_g (vg), .vga_b (vb), .vga_hs (vhs), .vga_vs (vvs),
+        .sd_clk (sd_clk), .sd_mosi (sd_mosi), .sd_miso (sd_miso), .sd_cs_n (sd_cs_n),
         .sdram_clk (s_clk), .sdram_cke (s_cke), .sdram_cs_n (s_cs_n), .sdram_ras_n (s_ras_n),
         .sdram_cas_n (s_cas_n), .sdram_we_n (s_we_n), .sdram_ba (s_ba), .sdram_a (s_a),
         .sdram_ldqm (s_ldqm), .sdram_udqm (s_udqm), .sdram_dq (s_dq)
@@ -349,6 +353,36 @@ module tb_probe;
                  hs_count);
         check(hs_count == 806, "806 lines per frame");
 
+        $display("11. SPI");
+        // a) 3 bytes out with CS asserted, then released; slave answers 11 22 33
+        sl_out[0] = 8'h11; sl_out[1] = 8'h22; sl_out[2] = 8'h33; sl_n = 3; sl_i = 0; sl_got = 0;
+        set_hdr(8'h05, 8'hA1);
+        req[3] = 8'h01; req[4] = 8'hFF; req[5] = 8'd2; req[6] = 8'd0; req[7] = 8'd3;
+        req[8] = 8'h40; req[9] = 8'h95; req[10] = 8'hC3; req_n = 11;
+        transact(80 * BYTE_CYC, ok);
+        check(ok && rsp_n == 7 && rsp[3] == 0, "SPI answered with 3 bytes");
+        check(rsp[4] == 8'h11 && rsp[5] == 8'h22 && rsp[6] == 8'h33, "SPI bytes in");
+        check(sl_got == 3 && sl_in[0] == 8'h40 && sl_in[1] == 8'h95 && sl_in[2] == 8'hC3,
+              "SPI bytes out");
+        check(sd_cs_n == 1'b1, "CS released after");
+        // b) skip mode: FF FF FF then FE A5 5A; ask for 3 bytes after skipping FF, keep CS low
+        sl_out[0] = 8'hFF; sl_out[1] = 8'hFF; sl_out[2] = 8'hFF; sl_out[3] = 8'hFE;
+        sl_out[4] = 8'hA5; sl_out[5] = 8'h5A; sl_n = 6; sl_i = 0; sl_got = 0;
+        set_hdr(8'h05, 8'hA2);
+        req[3] = 8'h07; req[4] = 8'hFF; req[5] = 8'd2; req[6] = 8'd0; req[7] = 8'd3; req_n = 8;
+        transact(80 * BYTE_CYC, ok);
+        check(ok && rsp_n == 7 && rsp[3] == 0, "skip mode answered");
+        check(rsp[4] == 8'hFE && rsp[5] == 8'hA5 && rsp[6] == 8'h5A, "skip mode bytes");
+        check(sl_got == 6, "skip mode clocked 6 bytes");
+        check(sd_cs_n == 1'b0, "CS kept asserted");
+        // c) skip timeout: the slave only ever sends FF
+        sl_n = 0; sl_i = 0;
+        set_hdr(8'h05, 8'hA3);
+        req[3] = 8'h04; req[4] = 8'hFF; req[5] = 8'd1; req[6] = 8'd0; req[7] = 8'd1; req_n = 8;
+        transact(80 * BYTE_CYC + 65536 * 20, ok);
+        check(ok && rsp_n == 4 && rsp[3] == 8'd5, "skip timeout status");
+        check(sd_cs_n == 1'b1, "CS released after timeout");
+
         $display("SDRAM model: %0d reads, %0d writes, %0d refreshes, %0d violations",
                  ram.reads, ram.writes, ram.refreshes, ram.errors);
         check(ram.errors == 0, "SDRAM protocol/timing violations");
@@ -358,6 +392,32 @@ module tb_probe;
         if (errors == 0) $display("PASS");
         else $display("FAILED: %0d error(s)", errors);
         $finish;
+    end
+
+    // ---------------------------------------------------------------- scripted SPI slave (mode 0)
+    // Sends sl_out[0..sl_n-1] (then FF), MSB first; MISO changes on falling SCLK. Records MOSI.
+    reg [7:0] sl_out [0:15];
+    reg [7:0] sl_in  [0:15];
+    integer   sl_n = 0, sl_i = 0, sl_got = 0, sl_bit = 0;
+    reg [7:0] sl_cur, sl_sh;
+    always @(negedge sd_cs_n) begin
+        sl_bit = 0;
+        sl_cur = (sl_i < sl_n) ? sl_out[sl_i] : 8'hFF;
+        sd_miso = sl_cur[7];
+    end
+    always @(posedge sd_clk) if (!sd_cs_n || 1) begin
+        sl_sh = {sl_sh[6:0], sd_mosi};
+        sl_bit = sl_bit + 1;
+        if (sl_bit == 8) begin
+            if (sl_got < 16) sl_in[sl_got] = sl_sh;
+            sl_got = sl_got + 1;
+            sl_i = sl_i + 1;
+            sl_bit = 0;
+        end
+    end
+    always @(negedge sd_clk) begin
+        if (sl_bit == 0) sl_cur = (sl_i < sl_n) ? sl_out[sl_i] : 8'hFF;
+        sd_miso = sl_cur[7 - sl_bit];
     end
 
     // ---------------------------------------------------------------- pixel checker

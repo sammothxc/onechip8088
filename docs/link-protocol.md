@@ -34,7 +34,7 @@ Payload layout:
 - **Byte order:** multi-byte fields are big-endian. Memory contents are plain bytes at byte
   addresses, so 16-bit words in SDRAM are little-endian, as on x86.
 
-Status: 0 ok, 1 bad opcode, 2 bad length, 3 bad argument, 4 SDRAM not ready.
+Status: 0 ok, 1 bad opcode, 2 bad length, 3 bad argument, 4 SDRAM not ready, 5 timeout.
 
 ## Address spaces
 
@@ -67,6 +67,7 @@ expose on I/O ports later.
 | 02 | WRITE | addr (4), data (1–503) | — |
 | 03 | MEMTEST | start (4), count (4), seed (2) | errors (4), first bad word (4), expected (2), got (2) |
 | 04 | BAUD | div (2), ≥ 16 | — (sent at the old rate) |
+| 05 | SPI | flags (1), skip value (1), clock div (1), count (2), tx bytes (0–502) | `count` bytes received |
 
 Notes:
 - **PING flags:** bit 0 is SDRAM ready, bit 1 is baud trial in progress. `div` is the current bit
@@ -75,6 +76,16 @@ Notes:
   the range (x^16 + x^14 + x^13 + x^11 + 1, Galois; seed 0 means 0xACE1), then reads it back and
   compares. The pattern repeats every 65535 words. That's odd, so address-line faults show up as
   errors. All 32 MB takes about 7 s.
+- **SPI:** raw access to the SD card's SPI bus. SCLK = clk / (2 × div): 54 gives 398 kHz for
+  card init, 2 gives 10.7 MHz.
+  - Flags: bit 0 asserts CS during the transfer, bit 1 asserts it afterwards, bit 2 is skip mode.
+  - Normal mode: byte k sends tx byte k, or FF past the end, and returns what came back. A count
+    of 0 only sets CS.
+  - Skip mode: clock FF until a byte different from the skip value arrives. That byte plus
+    count − 1 more are returned. Skip FF to wait for R1 or a data token; skip 00 to wait out
+    write busy. After 65535 skipped bytes it answers status 5 and releases CS per bit 1.
+  - The SD protocol itself runs on the host (`SdCard` in `host/ocb.py`), the same way the BIOS
+    and ELKS will run it on the 8088.
 - **BAUD:** after the response has gone out, the FPGA switches rate and starts a trial. The trial
   commits with the next good frame at the new rate. If none arrives within 2^27 clocks (3.1 s),
   the FPGA reverts to the last committed rate. A bad rate can't lose the link. The ESP's rate is
@@ -86,6 +97,7 @@ Notes:
 |---|---|---|
 | 115,160 baud (div 373) | 9.2 KiB/s | 4.2 KiB/s |
 | 2,045,454 baud (div 21) | 117 KiB/s | 39 KiB/s |
+| SD sectors at 2,045,454 baud | 24 KiB/s | 11 KiB/s |
 
 WRITE is limited by one request in flight per Wi-Fi round trip. Pipelining (double-buffering in
 the FPGA plus several requests in flight) is the obvious later fix.

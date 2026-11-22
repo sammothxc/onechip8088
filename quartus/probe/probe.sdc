@@ -20,3 +20,8 @@ set_false_path -from * -to [get_ports {esp_txd led[*] led9 sdram_cke}]
 set_false_path -from [get_clocks {pll|altpll_component|pll|clk[0]}] -to [get_clocks {pll|altpll_component|pll|clk[1]}]
 set_false_path -from [get_clocks {pll|altpll_component|pll|clk[1]}] -to [get_clocks {pll|altpll_component|pll|clk[0]}]
 set_false_path -from * -to [get_ports {vga_r[*] vga_g[*] vga_b[*] vga_hs vga_vs}]
+
+# SD card: SCLK is a divided, registered signal (<= 10.7 MHz); MISO is sampled a half SCLK
+# period after the card changes it. Not worth modelling as a source-synchronous interface.
+set_false_path -from [get_ports {sd_miso}] -to *
+set_false_path -from * -to [get_ports {sd_clk sd_mosi sd_cs_n}]

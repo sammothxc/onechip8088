@@ -1,4 +1,4 @@
-// M1 probe bitstream (no CPU yet): debug bridge, SDRAM controller, CGA text video.
+// M1 probe bitstream (no CPU yet): debug bridge, SDRAM controller, CGA text video, SD over SPI.
 //
 //   ESP-01S <-> UART <-> link_rx/link_tx (SLIP + CRC) <-> bridge -+-> sdram <-> 32 MB SDRAM
 //                                                                 +-> VRAM, video registers
@@ -27,6 +27,11 @@ module probe (
     output wire [5:0]  vga_b,
     output wire        vga_hs,
     output wire        vga_vs,
+
+    output wire        sd_clk,              // PIN_63
+    output wire        sd_mosi,             // PIN_64 (CMD)
+    input  wire        sd_miso,             // PIN_62 (DAT0)
+    output wire        sd_cs_n,             // PIN_65 (DAT3)
 
     output wire        sdram_clk,           // PIN_38 (PLL e0)
     output wire        sdram_cke,
@@ -166,6 +171,24 @@ module probe (
     wire [15:0] sd_rdata;
     wire        sel_sd = (mspace == 8'd0);
 
+    wire [7:0] spi_div, spi_tx, spi_rx;
+    wire       spi_cs, spi_start, spi_done, spi_busy;
+
+    spi_master spi (
+        .clk     (clk),
+        .rst_n   (~rst),
+        .clk_div (spi_div),
+        .start   (spi_start),
+        .tx      (spi_tx),
+        .rx      (spi_rx),
+        .busy    (spi_busy),
+        .done    (spi_done),
+        .sclk    (sd_clk),
+        .mosi    (sd_mosi),
+        .miso    (sd_miso)
+    );
+    assign sd_cs_n = ~spi_cs;
+
     bridge #(.AW(AW)) br (
         .clk       (clk),
         .rst       (rst),
@@ -190,7 +213,14 @@ module probe (
         .mbe       (mbe),
         .mack      (mack),
         .mrdata    (mrdata),
-        .mready    (mready)
+        .mready    (mready),
+        .spi_div   (spi_div),
+        .spi_cs    (spi_cs),
+        .spi_start (spi_start),
+        .spi_tx    (spi_tx),
+        .spi_rx    (spi_rx),
+        .spi_done  (spi_done),
+        .spi_busy  (spi_busy)
     );
 
     sdram mem (

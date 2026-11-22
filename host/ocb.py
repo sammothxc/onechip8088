@@ -14,6 +14,10 @@
   ocb.py text ROW COL STRING [--attr 0x1F]
                                       write text to the screen (CP437; \\xNN escapes work)
   ocb.py cls [--attr 0x07]            clear the screen
+  ocb.py sdinfo                       initialize the SD card; type, capacity, CID
+  ocb.py sdread LBA [-n N] [-o FILE]  read sectors (hex dump, or to a file)
+  ocb.py sdtest [--lba L] [-n N]      write test patterns to N sectors, verify, restore the
+                                      original contents (default: 8 sectors at 90% of the card)
 
 Address spaces (high byte of ADDR): 0x00 SDRAM, 0x01 VRAM, 0x02 video registers.
 
@@ -36,8 +40,12 @@ ESP_MAX_BAUD = 3_000_000
 DIV_MIN = 16
 BOOT_BAUD = 115_200
 
-OP_PING, OP_READ, OP_WRITE, OP_MEMTEST, OP_BAUD = range(5)
-STATUS = {0: "ok", 1: "bad opcode", 2: "bad length", 3: "bad argument", 4: "SDRAM not ready"}
+OP_PING, OP_READ, OP_WRITE, OP_MEMTEST, OP_BAUD, OP_SPI = range(6)
+STATUS = {0: "ok", 1: "bad opcode", 2: "bad length", 3: "bad argument", 4: "SDRAM not ready",
+          5: "timeout"}
+SPI_CS, SPI_CS_AFTER, SPI_SKIP = 1, 2, 4
+SPI_DIV_INIT = 54                   # 42.95 MHz / 108 = 398 kHz (SD init must be <= 400 kHz)
+SPI_DIV_FAST = 2                    # 10.7 MHz
 MAX_WRITE = 480                     # the FPGA's frame buffer is 512 bytes
 MAX_READ = 4096
 SDRAM_WORDS = 1 << 24
@@ -155,6 +163,16 @@ class Bridge:
         for i in range(0, len(data), MAX_WRITE):
             self.transact(OP_WRITE, struct.pack(">I", addr + i) + data[i:i + MAX_WRITE])
 
+    def spi(self, tx=b"", count=None, cs=True, cs_after=True, skip=None, div=SPI_DIV_FAST):
+        """Exchange bytes on the SD card's SPI bus. tx is padded with FF up to count. With
+        skip=V, clock FF until a byte != V arrives, then return it and count-1 more bytes."""
+        if count is None:
+            count = len(tx)
+        flags = (SPI_CS if cs else 0) | (SPI_CS_AFTER if cs_after else 0) | (SPI_SKIP if skip is not None else 0)
+        args = struct.pack(">BBBH", flags, 0xFF if skip is None else skip, div, count) + tx
+        return self.transact(OP_SPI, args, reply_bytes=count,
+                             timeout=None if skip is None else 5.0)
+
     def memtest(self, start=0, count=SDRAM_WORDS, seed=0x1D0C):
         # ~10 SDRAM clocks per word per pass, two passes, plus margin
         t = 5.0 + count * 2 * 12 / self.clk
@@ -162,6 +180,147 @@ class Bridge:
                           timeout=t, tries=1)
         errors, first, exp, got = struct.unpack(">IIHH", b)
         return errors, first, exp, got
+
+
+# ------------------------------------------------------------------ SD card over the bridge's SPI
+class SdError(Exception):
+    pass
+
+
+def crc7(data):
+    crc = 0
+    for b in data:
+        for i in range(7, -1, -1):
+            crc <<= 1
+            if ((crc >> 7) ^ (b >> i)) & 1:
+                crc ^= 0x09
+            crc &= 0x7F
+    return (crc << 1) | 1
+
+
+class SdCard:
+    """SPI-mode SD driver, run from the host one bridge request per step. The same sequence
+    is what the BIOS option ROM and ELKS's ssd-sd.c will do on the 8088 later."""
+    def __init__(self, br):
+        self.br = br
+        self.div = SPI_DIV_INIT
+        self.sdhc = False
+        self.version = None
+
+    def cmd(self, idx, arg=0, extra=0, keep=False):
+        """Send a command; return (R1, the `extra` bytes after it). CS stays low if keep."""
+        c = bytes([0x40 | idx]) + struct.pack(">I", arg)
+        c += bytes([crc7(c)])
+        self.br.spi(c, div=self.div)
+        # Skip mode stops clocking at R1, so the data token of a read can't slip past.
+        try:
+            rx = self.br.spi(count=1 + extra, skip=0xFF, div=self.div)
+        except BridgeError:
+            self.release()
+            raise SdError(f"CMD{idx}: no response")
+        if not keep:
+            self.release()
+        return rx[0], rx[1:]
+
+    def release(self):
+        self.br.spi(count=1, cs=False, cs_after=False, div=self.div)
+
+    def acmd(self, idx, arg=0, extra=0):
+        self.cmd(55)
+        return self.cmd(idx, arg, extra)
+
+    def init(self):
+        self.div = SPI_DIV_INIT
+        self.br.spi(count=10, cs=False, cs_after=False, div=self.div)   # >= 74 clocks, CS high
+        for _ in range(10):
+            r1, _ = self.cmd(0)
+            if r1 == 0x01:
+                break
+        else:
+            raise SdError(f"CMD0: card never went idle (R1={r1:#04x}); is a card inserted?")
+        r1, r7 = self.cmd(8, 0x1AA, extra=4)
+        if r1 & 0x04:
+            self.version, hcs = 1, 0
+        elif r7[2:] == b"\x01\xaa":
+            self.version, hcs = 2, 1 << 30
+        else:
+            raise SdError(f"CMD8: bad echo {r7.hex()}")
+        t0 = time.monotonic()
+        while True:
+            r1, _ = self.acmd(41, hcs)
+            if r1 == 0x00:
+                break
+            if time.monotonic() - t0 > 2.0:
+                raise SdError(f"ACMD41: card stayed busy (R1={r1:#04x})")
+        if self.version == 2:
+            r1, ocr = self.cmd(58, extra=4)
+            self.sdhc = bool(ocr[0] & 0x40)
+        if not self.sdhc:
+            self.cmd(16, 512)                   # block length 512
+        self.div = SPI_DIV_FAST
+
+    def _read_data(self, n):
+        """After a command with keep=True: wait for the FE token, return n data bytes."""
+        try:
+            rx = self.br.spi(count=1 + n + 2, skip=0xFF, cs_after=False, div=self.div)
+        except BridgeError as e:
+            raise SdError(f"no data token ({e})")
+        if rx[0] != 0xFE:
+            raise SdError(f"data error token {rx[0]:#04x}")
+        return rx[1:1 + n]
+
+    def register(self, idx):                    # CMD9 = CSD, CMD10 = CID
+        r1, _ = self.cmd(idx, keep=True)
+        if r1:
+            self.release()
+            raise SdError(f"CMD{idx}: R1={r1:#04x}")
+        return self._read_data(16)
+
+    def blocks(self):
+        csd = self.register(9)
+        if csd[0] >> 6 == 1:                    # CSD v2
+            c_size = ((csd[7] & 0x3F) << 16) | (csd[8] << 8) | csd[9]
+            return (c_size + 1) * 1024
+        read_bl_len = csd[5] & 0x0F
+        c_size = ((csd[6] & 0x03) << 10) | (csd[7] << 2) | (csd[8] >> 6)
+        mult = ((csd[9] & 0x03) << 1) | (csd[10] >> 7)
+        return (c_size + 1) << (mult + 2) << read_bl_len >> 9
+
+    def addr(self, lba):
+        return lba if self.sdhc else lba * 512
+
+    def read(self, lba):
+        r1, _ = self.cmd(17, self.addr(lba), keep=True)
+        if r1:
+            self.release()
+            raise SdError(f"CMD17 lba {lba}: R1={r1:#04x}")
+        return self._read_data(512)
+
+    def write(self, lba, data):
+        assert len(data) == 512
+        r1, _ = self.cmd(24, self.addr(lba), keep=True)
+        if r1:
+            self.release()
+            raise SdError(f"CMD24 lba {lba}: R1={r1:#04x}")
+        block = b"\xff\xfe" + data + b"\xff\xff"    # gap byte, token, data, dummy CRC
+        self.br.spi(block[:400], div=self.div)
+        rx = self.br.spi(block[400:], count=len(block) - 400 + 1, div=self.div)
+        resp = rx[-1] & 0x1F
+        if resp != 0x05:
+            self.release()
+            raise SdError(f"write lba {lba}: data response {rx[-1]:#04x}")
+        # Busy: the card holds MISO low. One skip run is capped at 65535 bytes (~49 ms at
+        # 10.7 MHz); programming can take up to 250 ms, so keep polling for a second.
+        t0 = time.monotonic()
+        while True:
+            try:
+                self.br.spi(count=1, skip=0x00, cs_after=True, div=self.div)
+                break
+            except BridgeError:
+                if time.monotonic() - t0 > 1.0:
+                    self.release()
+                    raise SdError(f"write lba {lba}: card stayed busy for over 1 s")
+        self.release()
 
 
 # ------------------------------------------------------------------ baud changes (ESP + FPGA)
@@ -256,6 +415,10 @@ def main():
     p = sub.add_parser("text"); p.add_argument("row", type=int); p.add_argument("col", type=int)
     p.add_argument("string"); p.add_argument("--attr", type=num, default=0x07)
     p = sub.add_parser("cls"); p.add_argument("--attr", type=num, default=0x07)
+    sub.add_parser("sdinfo")
+    p = sub.add_parser("sdread"); p.add_argument("lba", type=num)
+    p.add_argument("-n", type=num, default=1); p.add_argument("-o", dest="out")
+    p = sub.add_parser("sdtest"); p.add_argument("--lba", type=num); p.add_argument("-n", type=num, default=8)
     a = ap.parse_args()
 
     br = Bridge(a.host, a.port)
@@ -320,6 +483,46 @@ def main():
         br.write(VRAM + (a.row * COLS + a.col) * 2, bytes(data))
     elif a.cmd == "cls":
         br.write(VRAM, bytes([0x20, a.attr]) * (COLS * ROWS))
+    elif a.cmd in ("sdinfo", "sdread", "sdtest"):
+        sd = SdCard(br)
+        try:
+            sd.init()
+            if a.cmd == "sdinfo":
+                n = sd.blocks()
+                cid = sd.register(10)
+                name = cid[3:8].decode("ascii", "replace")
+                print(f"SD v{sd.version} {'SDHC/SDXC (block addressed)' if sd.sdhc else 'SDSC (byte addressed)'}, "
+                      f"{n} sectors = {n * 512 / 1e9:.2f} GB; name '{name}', "
+                      f"manufacturer {cid[0]:#04x}, OEM '{cid[1:3].decode('ascii', 'replace')}', "
+                      f"rev {cid[8] >> 4}.{cid[8] & 15}, serial {struct.unpack('>I', cid[9:13])[0]:#010x}")
+            elif a.cmd == "sdread":
+                t0 = time.monotonic()
+                data = b"".join(sd.read(a.lba + i) for i in range(a.n))
+                dt = time.monotonic() - t0
+                if a.out:
+                    open(a.out, "wb").write(data)
+                    print(f"read {a.n} sectors from LBA {a.lba}: {len(data) / dt / 1024:.1f} KiB/s")
+                else:
+                    hexdump(a.lba * 512, data)
+            else:
+                lba = a.lba if a.lba is not None else int(sd.blocks() * 0.9)
+                orig = [sd.read(lba + i) for i in range(a.n)]
+                pats = [bytes((i * 7 + k * 13 + 0x5A) & 0xFF for k in range(512)) for i in range(a.n)]
+                t0 = time.monotonic()
+                for i in range(a.n):
+                    sd.write(lba + i, pats[i])
+                t1 = time.monotonic()
+                back = [sd.read(lba + i) for i in range(a.n)]
+                for i in range(a.n):
+                    sd.write(lba + i, orig[i])
+                restored = all(sd.read(lba + i) == orig[i] for i in range(a.n))
+                ok = back == pats
+                print(f"sdtest {a.n} sectors at LBA {lba}: {'OK' if ok else 'MISMATCH'}, "
+                      f"originals {'restored' if restored else 'NOT restored'}; "
+                      f"write {a.n * 512 / (t1 - t0) / 1024:.1f} KiB/s")
+                sys.exit(0 if ok and restored else 1)
+        except SdError as e:
+            sys.exit(f"SD: {e}")
     elif a.cmd == "baud":
         esp = Esp(br.ip, os.environ.get("ONECHIP_OTA_PASS"))
         ok = set_baud(br, esp, a.rate)
