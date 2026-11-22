@@ -39,7 +39,7 @@ module bridge #(
     output reg  [7:0]    mspace,            // address byte 3: 0 SDRAM, 1 VRAM, 2 video regs
     output reg  [23:0]   maddr,
     output reg  [15:0]   mwdata,
-    output reg  [1:0]    mbe,
+    output reg  [1:0]    mbe,               // byte lanes: written, or (reads) the one wanted
     input  wire          mack,
     input  wire [15:0]   mrdata,
     input  wire          mready,
@@ -404,6 +404,7 @@ module bridge #(
                     mwe    <= 1'b0;
                     mspace <= m_addr[31:24];
                     maddr  <= m_addr[24:1];
+                    mbe    <= m_addr[0] ? 2'b10 : 2'b01;    // which byte is wanted (side effects)
                     state <= B_RD_WAIT;
                 end
                 B_RD_WAIT:

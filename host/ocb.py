@@ -14,12 +14,16 @@
   ocb.py text ROW COL STRING [--attr 0x1F]
                                       write text to the screen (CP437; \\xNN escapes work)
   ocb.py cls [--attr 0x07]            clear the screen
+  ocb.py keys [--seconds S]           show keystrokes (scan code set 2, decoded) as they arrive
+  ocb.py board                        DIP switches, POST code, LED mode, keyboard FIFO
+  ocb.py leds VALUE|status|post       drive the 8 LEDs from VALUE, or back to status / POST code
+  ocb.py post VALUE                   set the POST code (the CPU will own it via port 80h)
   ocb.py sdinfo                       initialize the SD card; type, capacity, CID
   ocb.py sdread LBA [-n N] [-o FILE]  read sectors (hex dump, or to a file)
   ocb.py sdtest [--lba L] [-n N]      write test patterns to N sectors, verify, restore the
                                       original contents (default: 8 sectors at 90% of the card)
 
-Address spaces (high byte of ADDR): 0x00 SDRAM, 0x01 VRAM, 0x02 video registers.
+Address spaces (high byte of ADDR): 0x00 SDRAM, 0x01 VRAM, 0x02 video registers, 0x03 board.
 
 Numbers accept 0x prefixes. Changing the rate also changes the ESP's UART over HTTP, which needs
 ONECHIP_OTA_PASS. Standard library only; import it to script the bridge from Python.
@@ -51,6 +55,26 @@ MAX_READ = 4096
 SDRAM_WORDS = 1 << 24
 VRAM = 0x01000000
 VREGS = 0x02000000
+BOARD = 0x03000000
+KB_POP = BOARD + 0x100
+
+# Scan code set 2 (what the OneChipBook's keyboard MCU sends) -> key names, for display.
+SET2 = {0x1C: "A", 0x32: "B", 0x21: "C", 0x23: "D", 0x24: "E", 0x2B: "F", 0x34: "G", 0x33: "H",
+        0x43: "I", 0x3B: "J", 0x42: "K", 0x4B: "L", 0x3A: "M", 0x31: "N", 0x44: "O", 0x4D: "P",
+        0x15: "Q", 0x2D: "R", 0x1B: "S", 0x2C: "T", 0x3C: "U", 0x2A: "V", 0x1D: "W", 0x22: "X",
+        0x35: "Y", 0x1A: "Z", 0x45: "0", 0x16: "1", 0x1E: "2", 0x26: "3", 0x25: "4", 0x2E: "5",
+        0x36: "6", 0x3D: "7", 0x3E: "8", 0x46: "9", 0x0E: "`", 0x4E: "-", 0x55: "=", 0x5D: "\\",
+        0x66: "Backspace", 0x29: "Space", 0x0D: "Tab", 0x58: "CapsLock", 0x12: "LShift",
+        0x14: "LCtrl", 0x11: "LAlt", 0x59: "RShift", 0x5A: "Enter", 0x76: "Esc", 0x05: "F1",
+        0x06: "F2", 0x04: "F3", 0x0C: "F4", 0x03: "F5", 0x0B: "F6", 0x83: "F7", 0x0A: "F8",
+        0x01: "F9", 0x09: "F10", 0x78: "F11", 0x07: "F12", 0x7E: "ScrollLock", 0x54: "[",
+        0x5B: "]", 0x4C: ";", 0x52: "'", 0x41: ",", 0x49: ".", 0x4A: "/", 0x77: "NumLock",
+        0x7C: "KP*", 0x7B: "KP-", 0x79: "KP+", 0x71: "KP.", 0x70: "KP0", 0x69: "KP1", 0x72: "KP2",
+        0x7A: "KP3", 0x6B: "KP4", 0x73: "KP5", 0x74: "KP6", 0x6C: "KP7", 0x75: "KP8", 0x7D: "KP9"}
+SET2_E0 = {0x11: "RAlt", 0x14: "RCtrl", 0x70: "Insert", 0x71: "Delete", 0x6B: "Left",
+           0x6C: "Home", 0x69: "End", 0x75: "Up", 0x72: "Down", 0x7D: "PgUp", 0x7A: "PgDn",
+           0x74: "Right", 0x4A: "KP/", 0x5A: "KPEnter", 0x1F: "LWin", 0x27: "RWin", 0x2F: "Menu",
+           0x7C: "PrtSc", 0x12: "(PrtSc shift)"}
 COLS, ROWS = 80, 25
 
 END, ESC, ESC_END, ESC_ESC = 0xC0, 0xDB, 0xDC, 0xDD
@@ -415,6 +439,10 @@ def main():
     p = sub.add_parser("text"); p.add_argument("row", type=int); p.add_argument("col", type=int)
     p.add_argument("string"); p.add_argument("--attr", type=num, default=0x07)
     p = sub.add_parser("cls"); p.add_argument("--attr", type=num, default=0x07)
+    p = sub.add_parser("keys"); p.add_argument("--seconds", type=float, default=0)
+    sub.add_parser("board")
+    p = sub.add_parser("leds"); p.add_argument("value")
+    p = sub.add_parser("post"); p.add_argument("value", type=num)
     sub.add_parser("sdinfo")
     p = sub.add_parser("sdread"); p.add_argument("lba", type=num)
     p.add_argument("-n", type=num, default=1); p.add_argument("-o", dest="out")
@@ -483,6 +511,46 @@ def main():
         br.write(VRAM + (a.row * COLS + a.col) * 2, bytes(data))
     elif a.cmd == "cls":
         br.write(VRAM, bytes([0x20, a.attr]) * (COLS * ROWS))
+    elif a.cmd == "board":
+        b = br.read(BOARD, 6)
+        mode = {0: "status", 1: "POST code", 2: f"value {b[0]:#04x}"}.get(b[1] & 3, "?")
+        dips = " ".join(f"SW{i + 1}={'1' if b[2] >> i & 1 else '0'}" for i in range(8))
+        print(f"DIP {b[2]:#04x} ({dips})  POST {b[3]:#04x}  LEDs: {mode}  "
+              f"keyboard: {b[4]} waiting, {b[5]} dropped")
+    elif a.cmd == "leds":
+        if a.value in ("status", "post"):
+            br.write(BOARD + 1, bytes([0 if a.value == "status" else 1]))
+        else:
+            br.write(BOARD, bytes([num(a.value) & 0xFF, 2]))
+    elif a.cmd == "post":
+        br.write(BOARD + 3, bytes([a.value & 0xFF]))
+    elif a.cmd == "keys":
+        print("listening for keystrokes" + (f" for {a.seconds:g} s" if a.seconds else " (Ctrl-C stops)"))
+        t_end = time.monotonic() + a.seconds if a.seconds else None
+        pending = []
+        try:
+            while t_end is None or time.monotonic() < t_end:
+                n = br.read(BOARD + 4, 1)[0]
+                if n:
+                    pairs = br.read(KB_POP, 2 * n)
+                    pending += [pairs[i] for i in range(0, len(pairs), 2) if pairs[i + 1]]
+                while pending:                          # decode complete sequences
+                    if pending[0] == 0xE1:
+                        if len(pending) < 8: break
+                        print("  Pause  [e1 14 77 e1 f0 14 f0 77]"); del pending[:8]; continue
+                    i, ext, brk = 0, False, False
+                    while i < len(pending) and pending[i] in (0xE0, 0xF0):
+                        ext |= pending[i] == 0xE0; brk |= pending[i] == 0xF0; i += 1
+                    if i == len(pending): break
+                    code = pending[i]
+                    raw = " ".join(f"{x:02x}" for x in pending[:i + 1])
+                    name = (SET2_E0 if ext else SET2).get(code, f"? {code:#04x}")
+                    print(f"  {name:<12} {'up  ' if brk else 'down'}  [{raw}]", flush=True)
+                    del pending[:i + 1]
+                if not n:
+                    time.sleep(0.05)
+        except KeyboardInterrupt:
+            pass
     elif a.cmd in ("sdinfo", "sdread", "sdtest"):
         sd = SdCard(br)
         try:

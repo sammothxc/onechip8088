@@ -45,6 +45,7 @@ READ and WRITE addresses are `{space (1 byte), offset (3 bytes)}`:
 | 0x00 | SDRAM, 32 MB (offsets up to 0x1FFFFFF) |
 | 0x01 | Text VRAM, 4 KB: 2048 cells of {character, attribute}, mirrored across the space |
 | 0x02 | Video registers (below) |
+| 0x03 | Board registers (below) |
 | other | Reads return FF; writes are ignored |
 
 Video registers (space 2, byte offsets). They are the 6845-style state the CGA emulation will
@@ -57,6 +58,21 @@ expose on I/O ports later.
 | 4 | Cursor first scanline (0–15); bit 5 turns the cursor off |
 | 5 | Cursor last scanline (0–15) |
 | 6 | Bit 0: attribute bit 7 blinks (otherwise it gives a bright background). Bit 1: video on |
+
+Board registers (space 3, byte offsets):
+
+| Offset | Register |
+|---|---|
+| 0 | LED value, shown in LED mode 2 |
+| 1 | LED mode: 0 status (default), 1 POST code, 2 LED value |
+| 2 | DIP switches, read-only. A switch that is ON reads 0. Bit 0 = physical SW1 (PIN_53) |
+| 3 | POST code. The CPU will write it through port 80h; the host can write it for now |
+| 4 | Keyboard bytes waiting in the 16-byte FIFO (read-only) |
+| 5 | Keyboard bytes dropped because the FIFO was full (any write clears it) |
+| 0x100+ | Even offsets pop one keyboard byte (raw scan code set 2); the odd byte after each is 1 if that pop was valid. A READ of 2N bytes pops N |
+
+The bridge tells the hardware which byte of a word a READ wants. That is how a pop happens
+exactly once, even though each byte is fetched as a 16-bit word access.
 
 ## Channel 0 operations
 

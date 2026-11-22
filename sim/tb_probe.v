@@ -11,6 +11,7 @@
 //   9. VRAM (space 1) and video registers (space 2): write, read back; the power-up test card
 //  10. pixels: cell 0 = 'A' white on blue, compared against the font bitmap on the VGA outputs
 //  11. SPI: bytes out/in with CS, skip mode (wait for a non-FF byte), skip timeout
+//  12. board registers: PS/2 bytes through the keyboard FIFO, DIP switches, LED modes, POST code
 // Plus: the SDRAM model must report zero protocol or timing violations, and refresh must run.
 `timescale 1ns/1ps
 module tb_probe;
@@ -26,6 +27,8 @@ module tb_probe;
     wire       vhs, vvs;
     wire       sd_clk, sd_mosi, sd_cs_n;
     reg        sd_miso = 1'b1;
+    reg        ps2_clk = 1'b1, ps2_data = 1'b1;
+    reg  [7:0] dip = 8'hA5;
 
     wire        s_clk, s_cke, s_cs_n, s_ras_n, s_cas_n, s_we_n, s_ldqm, s_udqm;
     wire [1:0]  s_ba;
@@ -37,6 +40,7 @@ module tb_probe;
         .led (led), .led9 (led9),
         .vga_r (vr), .vga_g (vg), .vga_b (vb), .vga_hs (vhs), .vga_vs (vvs),
         .sd_clk (sd_clk), .sd_mosi (sd_mosi), .sd_miso (sd_miso), .sd_cs_n (sd_cs_n),
+        .ps2_clk (ps2_clk), .ps2_data (ps2_data), .dip (dip),
         .sdram_clk (s_clk), .sdram_cke (s_cke), .sdram_cs_n (s_cs_n), .sdram_ras_n (s_ras_n),
         .sdram_cas_n (s_cas_n), .sdram_we_n (s_we_n), .sdram_ba (s_ba), .sdram_a (s_a),
         .sdram_ldqm (s_ldqm), .sdram_udqm (s_udqm), .sdram_dq (s_dq)
@@ -383,6 +387,28 @@ module tb_probe;
         check(ok && rsp_n == 4 && rsp[3] == 8'd5, "skip timeout status");
         check(sd_cs_n == 1'b1, "CS released after timeout");
 
+        $display("12. keyboard FIFO, DIP, LEDs, POST");
+        ps2_send(8'h1C); ps2_send(8'hF0); ps2_send(8'h1C);      // 'A' make, break
+        set_hdr(8'h01, 8'hB1); put32(32'h03000000); put16(16'd6);
+        transact(80 * BYTE_CYC, ok);
+        check(ok && rsp_n == 10, "board registers read");
+        check(rsp[6] == 8'hA5, "DIP switches");
+        check(rsp[8] == 8'd3 && rsp[9] == 8'd0, "3 keyboard bytes waiting, none dropped");
+        set_hdr(8'h01, 8'hB2); put32(32'h03000100); put16(16'd8);  // 4 pops
+        transact(80 * BYTE_CYC, ok);
+        check(ok && rsp_n == 12, "keyboard pops answered");
+        check(rsp[4] == 8'h1C && rsp[5] == 8'd1 && rsp[6] == 8'hF0 && rsp[7] == 8'd1 &&
+              rsp[8] == 8'h1C && rsp[9] == 8'd1 && rsp[11] == 8'd0, "keyboard bytes in order, then empty");
+        check(dut.kb_n == 5'd0, "FIFO empty after pops");
+        set_hdr(8'h02, 8'hB3); put32(32'h03000000); req[req_n] = 8'h3C; req[req_n+1] = 8'h02;
+        req_n = req_n + 2;
+        transact(80 * BYTE_CYC, ok);
+        check(ok && led == 8'h3C, "LED mode 2 shows the host value");
+        set_hdr(8'h02, 8'hB4); put32(32'h03000001); req[req_n] = 8'h01; req[req_n+1] = 8'h00;
+        req[req_n+2] = 8'h99; req_n = req_n + 3;                    // mode 1, (DIP ignored), POST 99
+        transact(80 * BYTE_CYC, ok);
+        check(ok && led == 8'h99, "LED mode 1 shows the POST code");
+
         $display("SDRAM model: %0d reads, %0d writes, %0d refreshes, %0d violations",
                  ram.reads, ram.writes, ram.refreshes, ram.errors);
         check(ram.errors == 0, "SDRAM protocol/timing violations");
@@ -393,6 +419,23 @@ module tb_probe;
         else $display("FAILED: %0d error(s)", errors);
         $finish;
     end
+
+    // ---------------------------------------------------------------- PS/2 device (keyboard MCU)
+    // 11-bit frames, ~12.5 kHz clock; data changes while the clock is high.
+    task ps2_send(input [7:0] v);
+        integer j;
+        reg [10:0] f;
+        begin
+            f = {1'b1, ~^v, v, 1'b0};               // stop, odd parity, data LSB first, start
+            for (j = 0; j < 11; j = j + 1) begin
+                ps2_data = f[j];
+                #20000 ps2_clk = 1'b0;
+                #40000 ps2_clk = 1'b1;
+                #20000;
+            end
+            #100000;
+        end
+    endtask
 
     // ---------------------------------------------------------------- scripted SPI slave (mode 0)
     // Sends sl_out[0..sl_n-1] (then FF), MSB first; MISO changes on falling SCLK. Records MOSI.

@@ -1,19 +1,22 @@
-// M1 probe bitstream (no CPU yet): debug bridge, SDRAM controller, CGA text video, SD over SPI.
+// M1 probe bitstream (no CPU yet): debug bridge, SDRAM controller, CGA text video, SD over SPI,
+// PS/2 keyboard capture, LEDs / DIP switches / POST code.
 //
 //   ESP-01S <-> UART <-> link_rx/link_tx (SLIP + CRC) <-> bridge -+-> sdram <-> 32 MB SDRAM
 //                                                                 +-> VRAM, video registers
 //                                              VRAM -> cga_text (64.43 MHz) -> LCD
 //
 // Bridge address spaces (byte 3 of the address): 0 = SDRAM, 1 = VRAM (4 KB, mirrored),
-// 2 = video registers (docs/link-protocol.md). Other spaces read as FF and ignore writes.
+// 2 = video registers, 3 = board registers (docs/link-protocol.md). Other spaces read as FF and
+// ignore writes.
 //
 // The host side is host/ocb.py; the protocol is in docs/link-protocol.md. The ESP pins are the
 // ones linktest found on hardware: 236 = FPGA TX, 237 = FPGA RX.
 //
-// LEDs (active high; physical labels count from 1):
+// LEDs (active high; physical labels count from 1). LED mode 0 (the default) shows status:
 //   LED1  SDRAM initialized        LED2  frame received (65 ms window)
 //   LED3  frame sent (65 ms)       LED4  sticky: bad frame (CRC, overrun) since reset
-//   LED5  baud trial in progress   LED9  heartbeat
+//   LED5  baud trial in progress   LED6  keystroke (65 ms)
+// Mode 1 shows the POST code, mode 2 a host-written value. LED9 is always the heartbeat.
 module probe (
     input  wire        clk_21m,             // PIN_28
     input  wire        fnr_n,               // PIN_153, FN+R
@@ -32,6 +35,10 @@ module probe (
     output wire        sd_mosi,             // PIN_64 (CMD)
     input  wire        sd_miso,             // PIN_62 (DAT0)
     output wire        sd_cs_n,             // PIN_65 (DAT3)
+
+    input  wire        ps2_clk,             // PIN_68, from the keyboard MCU
+    input  wire        ps2_data,            // PIN_67
+    input  wire [7:0]  dip,                 // PIN_53..60; physical SW1 = dip[0]
 
     output wire        sdram_clk,           // PIN_38 (PLL e0)
     output wire        sdram_cke,
@@ -265,6 +272,87 @@ module probe (
         .doutb (vram_b_q)
     );
 
+    // ---- keyboard: PS/2 receiver into a 16-byte FIFO (registers, not a block RAM)
+    wire [7:0] kb_byte;
+    wire       kb_valid;
+
+    ps2_rx kbd (
+        .clk          (clk),
+        .rst_n        (~rst),
+        .ps2_clk_raw  (ps2_clk),
+        .ps2_data_raw (ps2_data),
+        .data         (kb_byte),
+        .data_valid   (kb_valid)
+    );
+
+    (* ramstyle = "logic" *) reg [7:0] kb_mem [0:15];    // 16 bytes: not worth an M4K
+    reg [3:0] kb_w, kb_r;
+    reg [4:0] kb_n;
+    reg [7:0] kb_drops;
+    reg [8:0] kb_hold;                      // {valid, byte} of the last pop
+    wire      kb_pop = l_go && !mwe && mspace == 8'd3 && maddr[7] && mbe[0];
+
+    // ---- board registers (space 3), byte offsets:
+    //   0 LED value (mode 2)   1 LED mode: 0 status, 1 POST code, 2 LED value
+    //   2 DIP switches (read)  3 POST code (port 80h later; host-writable for now)
+    //   4 keyboard bytes waiting (read)   5 keyboard bytes dropped, FIFO full (write clears)
+    //   0x100+ even: pop a keyboard byte; the odd byte after it: 1 if that pop was valid
+    reg [7:0] led_val, post;
+    reg [1:0] led_mode;
+    reg [7:0] dip_s0, dip_s;
+    always @(posedge clk) begin
+        dip_s0 <= dip;
+        dip_s  <= dip_s0;
+    end
+    reg [15:0] b_rd;
+    always @* begin
+        if (maddr[7])
+            b_rd = {7'd0, kb_hold[8], kb_hold[7:0]};
+        else case (maddr[1:0])
+            2'd0: b_rd = {6'd0, led_mode, led_val};
+            2'd1: b_rd = {post, dip_s};
+            2'd2: b_rd = {kb_drops, 3'd0, kb_n};
+            default: b_rd = 16'h0000;
+        endcase
+    end
+
+    always @(posedge clk) begin
+        if (rst) begin
+            kb_w     <= 4'd0;
+            kb_r     <= 4'd0;
+            kb_n     <= 5'd0;
+            kb_drops <= 8'd0;
+            kb_hold  <= 9'd0;
+            led_val  <= 8'd0;
+            led_mode <= 2'd0;
+            post     <= 8'd0;
+        end else begin
+            if (kb_pop)
+                kb_hold <= (kb_n != 5'd0) ? {1'b1, kb_mem[kb_r]} : 9'd0;
+            if (kb_valid && kb_n != 5'd16) begin
+                kb_mem[kb_w] <= kb_byte;
+                kb_w <= kb_w + 4'd1;
+            end else if (kb_valid)
+                kb_drops <= kb_drops + 8'd1;
+            if (kb_pop && kb_n != 5'd0)
+                kb_r <= kb_r + 4'd1;
+            case ({kb_valid && kb_n != 5'd16, kb_pop && kb_n != 5'd0})
+                2'b10: kb_n <= kb_n + 5'd1;
+                2'b01: kb_n <= kb_n - 5'd1;
+                default: ;
+            endcase
+            if (l_go && mwe && mspace == 8'd3 && !maddr[7]) case (maddr[1:0])
+                2'd0: begin
+                    if (mbe[0]) led_val  <= mwdata[7:0];
+                    if (mbe[1]) led_mode <= mwdata[9:8];
+                end
+                2'd1: if (mbe[1]) post <= mwdata[15:8];
+                2'd2: if (mbe[1]) kb_drops <= 8'd0;
+                default: ;
+            endcase
+        end
+    end
+
     // Video registers (space 2), byte offsets:
     //   0-1 start cell (11 bits)          2-3 cursor cell (11 bits)
     //   4   cursor first line (0-15), bit 5 = cursor off    5   cursor last line (0-15)
@@ -314,7 +402,8 @@ module probe (
             l_busy  <= 1'b0;
             l_ack   <= 1'b1;
             l_rdata <= (mspace == 8'd1) ? vram_a_q :
-                       (mspace == 8'd2) ? v_rd : 16'hFFFF;
+                       (mspace == 8'd2) ? v_rd :
+                       (mspace == 8'd3) ? b_rd : 16'hFFFF;
         end
     end
 
@@ -341,7 +430,7 @@ module probe (
 
     // ---------------------------------------------------------------- LEDs
     reg [25:0] beat;
-    reg        rx_seen, tx_seen, rx_led, tx_led, bad_seen;
+    reg        rx_seen, tx_seen, rx_led, tx_led, bad_seen, kb_seen, kb_led;
     always @(posedge clk) begin
         if (rst) begin
             beat     <= 26'd0;
@@ -350,7 +439,11 @@ module probe (
             rx_led   <= 1'b0;
             tx_led   <= 1'b0;
             bad_seen <= 1'b0;
+            kb_seen  <= 1'b0;
+            kb_led   <= 1'b0;
         end else begin
+            if (kb_valid)
+                kb_seen <= 1'b1;
             beat <= beat + 26'd1;
             if (frame_ok)
                 rx_seen <= 1'b1;
@@ -363,10 +456,14 @@ module probe (
                 tx_led  <= tx_seen;
                 rx_seen <= 1'b0;
                 tx_seen <= 1'b0;
+                kb_led  <= kb_seen;
+                kb_seen <= 1'b0;
             end
         end
     end
 
-    assign led  = {3'b000, trial, bad_seen, tx_led, rx_led, mready};
+    wire [7:0] status_leds = {2'b00, kb_led, trial, bad_seen, tx_led, rx_led, mready};
+    assign led  = (led_mode == 2'd1) ? post :
+                  (led_mode == 2'd2) ? led_val : status_leds;
     assign led9 = beat[25];
 endmodule

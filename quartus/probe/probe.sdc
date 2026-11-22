@@ -25,3 +25,6 @@ set_false_path -from * -to [get_ports {vga_r[*] vga_g[*] vga_b[*] vga_hs vga_vs}
 # period after the card changes it. Not worth modelling as a source-synchronous interface.
 set_false_path -from [get_ports {sd_miso}] -to *
 set_false_path -from * -to [get_ports {sd_clk sd_mosi sd_cs_n}]
+
+# Slow asynchronous inputs, synchronized in the RTL.
+set_false_path -from [get_ports {ps2_clk ps2_data dip[*]}] -to *

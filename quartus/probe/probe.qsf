@@ -1,4 +1,4 @@
-# M1 probe: debug bridge + SDRAM + CGA text video + SD over SPI (see rtl/probe.v).
+# M1 probe: debug bridge, SDRAM, CGA text video, SD over SPI, PS/2, LEDs/DIP (see rtl/probe.v).
 # Quartus II 11.0 (Build 157 Web Edition)
 
 set_global_assignment -name FAMILY Cyclone
@@ -30,6 +30,7 @@ set_global_assignment -name VERILOG_FILE ../../rtl/video/timing.v
 set_global_assignment -name VERILOG_FILE ../../rtl/video/vram.v
 set_global_assignment -name VERILOG_FILE ../../rtl/video/cga_text.v
 set_global_assignment -name VERILOG_FILE ../../rtl/spi_master.v
+set_global_assignment -name VERILOG_FILE ../../rtl/ps2_rx.v
 set_global_assignment -name VERILOG_FILE ../../rtl/probe.v
 set_global_assignment -name SDC_FILE probe.sdc
 
@@ -120,6 +121,22 @@ set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to sd_cs_n
 set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sd_clk
 set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sd_mosi
 set_instance_assignment -name CURRENT_STRENGTH_NEW 4MA -to sd_cs_n
+
+# PS/2 from the keyboard MCU (as onechipbook-dev/03-keyboard; pull-ups as in the Apple II core)
+set_location_assignment PIN_68 -to ps2_clk
+set_location_assignment PIN_67 -to ps2_data
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to ps2_clk
+set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to ps2_data
+
+# DIP switches; physical SW1 = PIN_53 = dip[0]
+set_location_assignment PIN_53 -to dip[0]
+set_location_assignment PIN_54 -to dip[1]
+set_location_assignment PIN_55 -to dip[2]
+set_location_assignment PIN_56 -to dip[3]
+set_location_assignment PIN_57 -to dip[4]
+set_location_assignment PIN_58 -to dip[5]
+set_location_assignment PIN_59 -to dip[6]
+set_location_assignment PIN_60 -to dip[7]
 
 # SDRAM I/O: registers in the I/O cells for tight, repeatable timing; drive and pull-ups as in
 # the Apple II core.

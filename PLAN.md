@@ -322,7 +322,14 @@ Each milestone ends on real hardware.
     `host/ocb.py` runs the SPI-mode protocol: init, CSD/CID, read, write.
   - The installed card is 1 GB SDSC v1 (Samsung). Write/verify/restore passes.
   - Speed is 24 KiB/s read and 11 KiB/s write at 2 Mbaud, limited by round trips.
-- PS/2 capture, LEDs and DIP switches, the POST latch.
+- PS/2 capture, LEDs and DIP switches, the POST latch. **Done 2026-11-22:**
+  - `ocb.py keys` decodes live keystrokes.
+  - The keyboard MCU sends set 2 with `e0` extended keys and typematic repeat. One key (likely
+    Fn) sends code `00`.
+  - The DIPs are active-low: ON reads 0, SW1 = bit 0.
+  - The POST register drives the LEDs in LED mode 1; the CPU takes it over in M2/M3.
+- **M1 exit met 2026-11-22:** all 32 MB pass memtest, the host draws on the LCD, SD sectors
+  read and write, and keystrokes are seen.
 - *Exit:* the host passes an SDRAM memtest, draws text on the LCD, reads SD sectors and sees keystrokes.
 
 **M2: 8088 in simulation.**
