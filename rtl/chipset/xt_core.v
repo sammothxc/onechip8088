@@ -9,7 +9,9 @@
 // I/O map:
 //   20-21 PIC   40-43 PIT   60-63 PPI (keyboard, speaker, switches)   80 POST code
 //   A0 NMI mask (stored only)   3D0-3D7 CRTC index/data (even/odd)   3D8 mode   3D9 colour
-//   3DA status   3F8-3FF COM1   300-30F onechip devices (dev_* port)   anything else reads FF
+//   3DA status   3F8-3FF COM1   2B0-2BF link-disk mailbox (linkdisk.v; served through ld_*)
+//   2C0-2CF onechip devices (dev_* port)   anything else reads FF
+// (Not 300h: ELKS probes an NE2000 there, and its probe writes would fire mailbox commands.)
 //
 // IRQs: 0 PIT counter 0, 1 keyboard, 4 COM1, others from irq_ext.
 module xt_core (
@@ -52,7 +54,16 @@ module xt_core (
     input  wire        vid_vblank,      // synchronized to clk
     input  wire        vid_blank,       // horizontal or vertical blank
 
-    // onechip devices at 300h-30Fh
+    // link-disk mailbox server side (see linkdisk.v)
+    output wire        ld_req,
+    output wire [7:0]  ld_cmd,
+    output wire [31:0] ld_lba,
+    output wire [7:0]  ld_count,
+    output wire [19:0] ld_addr,
+    input  wire        ld_done,
+    input  wire        ld_err,
+
+    // onechip devices at 2C0h-2CFh
     output wire        dev_cs,
     output wire [3:0]  dev_a,
     output wire        dev_wr,
@@ -104,7 +115,8 @@ module xt_core (
     wire sel_colr = (ioa == 16'h03D9);
     wire sel_stat = (ioa == 16'h03DA);
     wire sel_com  = (ioa[15:3] == 13'h007F);           // 3F8-3FF
-    wire sel_dev  = (ioa[15:4] == 12'h030);
+    wire sel_ld   = (ioa[15:4] == 12'h02B);
+    wire sel_dev  = (ioa[15:4] == 12'h02C);
 
     localparam X_IDLE = 2'd0, X_IO = 2'd1, X_MEM = 2'd2;
     reg  [1:0] xs;
@@ -144,6 +156,13 @@ module xt_core (
         .tx_valid (com_tx_valid), .tx_data (com_tx_data), .tx_ready (com_tx_ready),
         .rx_valid (com_rx_valid), .rx_data (com_rx_data), .rx_ready (com_rx_ready),
         .irq (com_irq)
+    );
+
+    wire [7:0] ld_dout;
+    linkdisk ld (
+        .clk (clk), .rst (rst), .cs (sel_ld), .a (ioa[3:0]), .wr (io_wr), .din (bus_wdata),
+        .dout (ld_dout), .req (ld_req), .cmd (ld_cmd), .lba (ld_lba), .count (ld_count),
+        .addr (ld_addr), .done (ld_done), .err (ld_err)
     );
 
     assign dev_cs  = sel_dev && bus_io;
@@ -198,6 +217,7 @@ module xt_core (
                       (sel_crtc && ioa[0]) ? crtc_q :
                       sel_stat ? {4'hF, vid_vblank, 2'b00, vid_blank} :
                       sel_com  ? com_dout :
+                      sel_ld   ? ld_dout :
                       sel_dev  ? dev_dout : 8'hFF;
 
     // ---------------------------------------------------------------- bus cycle sequencing

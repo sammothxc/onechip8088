@@ -125,7 +125,8 @@ Cyclone I EP1C12Q240C8 resources:
 | 80 | POST code latch, mirrored to the LEDs and readable over the link |
 | 3D4/3D5, 3D8, 3D9, 3DA | CRTC subset (cursor, start address, readback), mode, color, status with live retrace bits |
 | 3F8–3FF | COM1. Its bytes travel over the link to a PTY on the host. |
-| 300–30F (proposed) | onechip8088 devices: SPI/SD, disk mailbox, ID/turbo/DIP register |
+| 2B0–2BF | link-disk mailbox (`rtl/chipset/linkdisk.v`). Not 300h: ELKS probes an NE2000 there |
+| 2C0–2CF | onechip8088 devices: SPI/SD, ID/turbo/DIP register |
 | 00–0F, 81–8F | No DMA. We stub the registers only if the BIOS POST insists. |
 
 ### Block RAM budget (52 M4K)
@@ -335,7 +336,15 @@ Each milestone ends on real hardware.
 **M2: 8088 in simulation.**
 - MCL86, the wrapper and the chipset in Verilator, with SDRAM, SD and PS/2 models and the same daemon.
 - Sequence: BIOS POST, INT 19h, the option ROM, then the link disk boots ELKS with its console on COM1.
-- *Exit:* an ELKS shell prompt in simulation.
+- *Exit:* an ELKS shell prompt in simulation. **Met 2026-11-22:**
+  - The stock ELKS 0.9.2 `hd32mbr-minix.img` boots over the link disk under Verilator
+    (`make -C sim vxt`): BIOS POST, option ROM, MBR, kernel, root mount, `login: root`, `ls`,
+    `uname`. About 25 s of PC time, 4 minutes of wall time.
+  - CPU: SingleStepTests 7,403/7,700 before the PUSHF/INT microcode patch, which fixes that
+    group. Known deviations: AF after MOVS, AAM/AAD partial, divide-overflow pushes, undocumented
+    SETMO.
+  - Open: the user's bleeding-edge kernel (same partition) hangs in `get_free_buffer` after
+    `hda:(0,64512)` on our machine but boots in QEMU. To be investigated.
 
 **M3: 8088 on hardware.**
 - The same RTL on the board. The BIOS is uploaded over Wi-Fi and ELKS boots from the host image.

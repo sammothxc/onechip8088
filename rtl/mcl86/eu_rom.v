@@ -7,7 +7,7 @@
 // The init file path is relative to the Quartus project directory (quartus/<proj>/). Simulations
 // run from elsewhere override it with +define+MCL86_UCODE_HEX="...".
 `ifndef MCL86_UCODE_HEX
-`define MCL86_UCODE_HEX "../../rtl/mcl86/ucode_v4.hex"
+`define MCL86_UCODE_HEX "../../rtl/mcl86/ucode_oc.hex"
 `endif
 
 module EU4Kx32 (

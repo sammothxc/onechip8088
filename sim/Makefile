@@ -4,7 +4,7 @@ VVP      ?= vvp
 RTL      := ../rtl
 ARGS     ?=
 
-.PHONY: all linktest probe cpu_smoke sst xt clean
+.PHONY: all linktest probe cpu_smoke sst xt vxt clean
 all: linktest probe cpu_smoke
 
 build:
@@ -34,7 +34,7 @@ probe: build/probe.vvp
 	$(VVP) -n $< $(ARGS)
 
 CPU_SRC  := $(RTL)/cpu/cpu86.v $(RTL)/cpu/biu_sync.v $(RTL)/mcl86/eu.v $(RTL)/mcl86/eu_rom.v
-CPU_DEFS := -DMCL86_UCODE_HEX='"../rtl/mcl86/ucode_v4.hex"'
+CPU_DEFS := -DMCL86_UCODE_HEX='"../rtl/mcl86/ucode_oc.hex"'
 
 build/cpu_smoke.vvp: cpu/tb_cpu_smoke.v $(CPU_SRC) cpu/smoke.hex | build
 	$(IVERILOG) -g2005 -Wall -Wno-timescale -Wno-implicit $(CPU_DEFS) -s tb_cpu_smoke -o $@ cpu/tb_cpu_smoke.v $(CPU_SRC)
@@ -53,16 +53,34 @@ sst: build/sst.vvp
 
 # Whole PC/XT (CPU + chipset) running the BIOS from fw/build/bios.bin (fw/build_bios.sh)
 XT_SRC := sys/tb_xt.v $(RTL)/chipset/xt_core.v $(RTL)/chipset/pic8259.v $(RTL)/chipset/pit8253.v \
-          $(RTL)/chipset/ppi_xt.v $(RTL)/chipset/uart8250.v $(CPU_SRC)
+          $(RTL)/chipset/ppi_xt.v $(RTL)/chipset/uart8250.v $(RTL)/chipset/linkdisk.v $(CPU_SRC)
+ELKS_IMG ?= $(HOME)/.cache/onechip8088/elks/v0.9.2/hd32mbr-minix.img
 XT_ARGS ?=
 build/bios.hex: ../fw/build/bios.bin | build
 	python3 -c "import sys; d=open(sys.argv[1],'rb').read(); open(sys.argv[2],'w').write('\\n'.join('%02x'%b for b in d)+'\\n')" $< $@
 
+build/linkdisk.hex: ../fw/linkdisk.asm ../tools/romsum.py | build
+	nasm -f bin -o ../fw/build/linkdisk.bin ../fw/linkdisk.asm && python3 ../tools/romsum.py ../fw/build/linkdisk.bin
+	python3 -c "import sys; d=open(sys.argv[1],'rb').read(); open(sys.argv[2],'w').write('\\n'.join('%02x'%b for b in d)+'\\n')" ../fw/build/linkdisk.bin $@
+
+build/disk.img: | build
+	ln -sf $(ELKS_IMG) $@
+
 build/xt.vvp: $(XT_SRC) | build
 	$(IVERILOG) -g2005 -Wall -Wno-timescale -Wno-implicit $(CPU_DEFS) -s tb_xt -o $@ $(XT_SRC)
 
-xt: build/xt.vvp build/bios.hex
+xt: build/xt.vvp build/bios.hex build/linkdisk.hex build/disk.img
 	$(VVP) -n $< $(XT_ARGS)
+
+# The same system testbench under Verilator (~100x faster): make vxt XT_ARGS=+ms=3000
+VERILATOR ?= verilator
+VFLAGS := --binary --timing -j 8 -O3 -CFLAGS -O2 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN \
+          -Wno-TIMESCALEMOD -Wno-UNOPTFLAT
+build/vxt/vxt: $(XT_SRC) | build
+	$(VERILATOR) $(VFLAGS) --top-module tb_xt $(CPU_DEFS) --Mdir build/vxt -o vxt $(XT_SRC) > build/vxt.log 2>&1 || (tail -20 build/vxt.log; false)
+
+vxt: build/vxt/vxt build/bios.hex build/linkdisk.hex build/disk.img
+	./build/vxt/vxt $(XT_ARGS)
 
 clean:
 	rm -rf build

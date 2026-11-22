@@ -1,9 +1,12 @@
 // SingleStepTests 8088 runner for rtl/cpu/cpu86 (vectors from tools/sst.py).
 //
 // Each test: load memory, reset, let the reset vector and the loader set up the registers and
-// far-jump to the test, run the test instruction, and stop when the microsequencer dispatches
-// the NOP after it. Every byte the real CPU fetched after the instruction is 90h. Then compare
-// registers (flags under the opcode's mask) and memory.
+// far-jump to the test, run the test instruction (its prefixes plus the opcode: P dispatches),
+// and stop at the next dispatch at the expected final IP. That is the following instruction;
+// MCL86 re-dispatches a REP string opcode for every iteration, so "the next dispatch" alone
+// isn't enough. A wrong final IP shows up as a timeout. Then compare registers
+// (flags under the opcode's mask) and memory. Memory the test touched goes back to 90h after it,
+// since the suite assumes unlisted bytes are NOPs.
 //
 // Dispatches are seen as the EU's microcode jump into the opcode table, with the opcode on
 // PFQ_TOP_BYTE and IP (pfq_addr_out) still pointing at it. The loader ends with a far jump
@@ -31,13 +34,20 @@ module tb_sst;
 
     reg [7:0] mem [0:(1<<20)-1];
     integer wait_n = 0;
+    // Every address a test loads or writes, so it can go back to 90h afterwards: the suite
+    // assumes untouched memory reads as NOP, and our prefetch runs further than the real CPU's.
+    integer touched [0:65535];
+    integer n_touched = 0;
     always @(posedge clk) begin
         ack_r <= 1'b0;
         if (req && !ack_r) begin
             if (wait_n == 0) begin
                 ack_r <= 1'b1;
                 if (io)        rdata <= 8'hFF;
-                else if (we)   mem[addr] <= wdata;
+                else if (we) begin
+                    mem[addr] <= wdata;
+                    if (n_touched < 65536) begin touched[n_touched] = addr; n_touched = n_touched + 1; end
+                end
                 else           rdata <= mem[addr];
                 wait_n = $random & 1;
             end else
@@ -68,12 +78,14 @@ module tb_sst;
     reg [8*16-1:0] last_file = "";
     integer file_pass = 0, file_fail = 0;
     reg [8*400-1:0] file_line;
+    reg [8*256-1:0] vecfile;
 
     initial begin
         rn[0]="ax"; rn[1]="bx"; rn[2]="cx"; rn[3]="dx"; rn[4]="sp"; rn[5]="bp"; rn[6]="si";
         rn[7]="di"; rn[8]="cs"; rn[9]="ds"; rn[10]="es"; rn[11]="ss"; rn[12]="ip"; rn[13]="fl";
         for (i = 0; i < (1<<20); i = i + 1) mem[i] = 8'h90;
-        fd = $fopen("build/sst.vec", "r");
+        if (!$value$plusargs("vec=%s", vecfile)) vecfile = "build/sst.vec";
+        fd = $fopen(vecfile, "r");
         if (fd == 0) begin $display("no build/sst.vec (run tools/sst.py gen)"); $finish; end
         forever begin
             r = $fscanf(fd, "%s", tok);
@@ -92,7 +104,11 @@ module tb_sst;
                 end
             end else if (tok == "P") r = $fscanf(fd, "%h", p_need);
             else if (tok == "K") r = $fscanf(fd, "%h", fmask);
-            else if (tok == "M") begin r = $fscanf(fd, "%h %h", a, v); mem[a] = v; end
+            else if (tok == "M") begin
+                r = $fscanf(fd, "%h %h", a, v);
+                mem[a] = v;
+                if (n_touched < 65536) begin touched[n_touched] = a; n_touched = n_touched + 1; end
+            end
             else if (tok == "R") begin
                 for (i = 0; i < 14; i = i + 1) r = $fscanf(fd, "%h", exp_r[i]);
             end else if (tok == "F") begin
@@ -117,7 +133,7 @@ module tb_sst;
                 if (dispatch) begin
                     if (ea_seen < 2) begin
                         if (disp_op == 8'hEA) ea_seen = ea_seen + 1;
-                    end else if (cnt >= p_need && disp_op == 8'h90) begin
+                    end else if (cnt >= p_need && cpu.biu.pfq_addr_out == exp_r[12][15:0]) begin
                         done = 1;
                         got_ip = cpu.biu.pfq_addr_out;
                     end else
@@ -159,6 +175,9 @@ module tb_sst;
                 passed = passed + 1; file_pass = file_pass + 1;
             end
             rst = 1;                                    // hold the CPU while the next test loads
+            @(posedge clk);
+            for (i = 0; i < n_touched; i = i + 1) mem[touched[i]] = 8'h90;
+            n_touched = 0;
         end
     endtask
 endmodule

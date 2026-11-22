@@ -84,6 +84,7 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("-o", default="sim/build/sst.vec")
     ap.add_argument("--seed", type=int, default=8088)
+    ap.add_argument("--pick", help="FILE:INDEX[,FILE:INDEX...] specific tests instead of a sample")
     a = ap.parse_args()
 
     meta = json.load(open(fetch("metadata.json")))
@@ -93,6 +94,12 @@ def main():
             names += [f"{op}.{r}" for r in sorted(e["reg"])]
         else:
             names.append(op)
+    picks_by = {}
+    if a.pick:
+        for fi in a.pick.split(","):
+            f, i = fi.split(":")
+            picks_by.setdefault(f.upper(), []).append(int(i))
+        a.only = ",".join(picks_by)
     if a.only:
         want = set(a.only.upper().split(","))
         names = [n for n in names if n in want or n.split(".")[0] in want]
@@ -108,7 +115,7 @@ def main():
                 tests = json.load(gzip.open(fetch(name + ".json.gz")))
             except urllib.error.HTTPError:
                 continue                                  # no file for this one
-            picks = rng.sample(range(len(tests)), min(a.n, len(tests)))
+            picks = picks_by.get(name) or rng.sample(range(len(tests)), min(a.n, len(tests)))
             for idx in picks:
                 t = tests[idx]
                 used = {addr for addr, _ in t["initial"]["ram"]} | {addr for addr, _ in t["final"]["ram"]}
