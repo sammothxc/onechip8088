@@ -6,6 +6,8 @@
 //   B8000-BFFFF  text VRAM (space 1), 4 KB mirrored. CGA has 16 KB; see PLAN.md
 //   everything else  SDRAM (space 0) at the same address. C0000-FFFFF is write-protected so
 //                    the BIOS and option ROM copies the host loads there behave as ROM
+//   with boot_overlay set: reads of FFC00-FFFFF come from the 1 KB boot ROM (space 4), and
+//                    C0000-FFFFF is writable, so the SD loader can put the BIOS in place
 // I/O map:
 //   20-21 PIC   40-43 PIT   60-63 PPI (keyboard, speaker, switches)   80 POST code
 //   A0 NMI mask (stored only)   3D0-3D7 CRTC index/data (even/odd)   3D8 mode   3D9 colour
@@ -20,6 +22,7 @@ module xt_core (
     input  wire        tick_pit,        // 1.193182 MHz enable
     input  wire        turbo,
     input  wire [7:0]  cc_div,
+    input  wire        boot_overlay,
 
     // memory port (space: 0 SDRAM, 1 VRAM; addr in 16-bit words; one byte lane per access)
     output reg         m_req,
@@ -70,6 +73,7 @@ module xt_core (
     output wire        dev_rd,
     output wire [7:0]  dev_din,
     input  wire [7:0]  dev_dout,
+    input  wire        dev_wait,        // hold the current dev_* I/O cycle (no ack, no strobes)
 
     input  wire [7:2]  irq_ext,         // IRQ2,3,5,6,7 (bit 4 unused: COM1 is internal)
     output reg  [7:0]  post,
@@ -124,7 +128,8 @@ module xt_core (
 
     localparam X_IDLE = 2'd0, X_IO = 2'd1, X_MEM = 2'd2;
     reg  [1:0] xs;
-    wire go    = bus_req && !ack_r && xs == X_IDLE;
+    wire stall = bus_io && sel_dev && dev_wait;
+    wire go    = bus_req && !ack_r && xs == X_IDLE && !stall;
     wire io_wr = go && bus_io && bus_we;
     wire io_rd = go && bus_io && !bus_we;
 
@@ -227,6 +232,7 @@ module xt_core (
     // ---------------------------------------------------------------- bus cycle sequencing
     wire       is_vram = (bus_addr[19:15] == 5'b10111);          // B8000-BFFFF
     wire       is_rom  = (bus_addr[19:18] == 2'b11);             // C0000-FFFFF
+    wire       is_boot = boot_overlay && (bus_addr[19:10] == 10'h3FF);   // FFC00-FFFFF
 
     always @(posedge clk) begin
         ack_r <= 1'b0;
@@ -242,13 +248,14 @@ module xt_core (
                     end else if (bus_io) begin
                         bus_rdata <= io_q;
                         ack_r     <= 1'b1;
-                    end else if (bus_we && is_rom) begin
+                    end else if (bus_we && is_rom && !boot_overlay) begin
                         ack_r     <= 1'b1;                          // ROM: write ignored
                     end else begin
                         m_req   <= 1'b1;
                         m_we    <= bus_we;
-                        m_space <= is_vram ? 8'd1 : 8'd0;
-                        m_addr  <= is_vram ? {13'd0, bus_addr[11:1]} : {5'd0, bus_addr[19:1]};
+                        m_space <= (is_boot && !bus_we) ? 8'd4 : is_vram ? 8'd1 : 8'd0;
+                        m_addr  <= (is_boot && !bus_we) ? {15'd0, bus_addr[9:1]} :
+                                   is_vram ? {13'd0, bus_addr[11:1]} : {5'd0, bus_addr[19:1]};
                         m_wdata <= {bus_wdata, bus_wdata};
                         m_be    <= bus_addr[0] ? 2'b10 : 2'b01;
                         xs      <= X_MEM;

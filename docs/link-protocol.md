@@ -65,7 +65,7 @@ Board registers (space 3, byte offsets):
 |---|---|
 | 0 | LED value, shown in LED mode 2 |
 | 1 | LED mode: 0 status (default), 1 POST code, 2 LED value |
-| 2 | DIP switches, read-only. A switch that is ON reads 0. Bit 0 = physical SW1 (PIN_53) |
+| 2 | DIP switches, read-only. A switch that is ON (up) reads 1. Bit 0 = physical SW1 (PIN_53) |
 | 3 | POST code. The CPU will write it through port 80h; the host can write it for now |
 | 4 | Keyboard bytes waiting in the 16-byte FIFO (read-only) |
 | 5 | Keyboard bytes dropped because the FIFO was full (any write clears it) |

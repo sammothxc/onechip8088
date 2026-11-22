@@ -22,6 +22,11 @@
                                       disk from IMG and bridge COM1 to this terminal (soc bitstream)
   ocb.py serve [--disk IMG]           keep serving a running 8088 (disk + COM1), no reload
   ocb.py cpu stop|run|where           hold or release the 8088, or sample its CS:IP
+  ocb.py sdflash [--image IMG]        hold the 8088 and write the firmware (tools/mksd.py layout)
+                                      into the card's MBR gap; with --image, first the image's
+                                      non-empty sectors (zero sectors are skipped)
+  ocb.py sdboot [--cc N]              reset the 8088 into the boot ROM (boots from the SD card,
+                                      as at power-up); then COM1 console like serve
   ocb.py sdinfo                       initialize the SD card; type, capacity, CID
   ocb.py sdread LBA [-n N] [-o FILE]  read sectors (hex dump, or to a file)
   ocb.py sdtest [--lba L] [-n N]      write test patterns to N sectors, verify, restore the
@@ -445,6 +450,12 @@ def boot(br, a):
     disk_size = os.path.getsize(a.disk)
     if a.baud:
         set_baud(br, Esp(br.ip, os.environ.get("ONECHIP_OTA_PASS")), a.baud)
+    if a.cmd == "sdboot":
+        ctl = 0x04 | (0x02 if a.cc == 0 else 0)     # overlay on: the boot ROM at FFFF0
+        br.write(BOARD + 8, bytes([ctl, a.cc or 6]))
+        br.write(BOARD + 8, bytes([ctl | 1, a.cc or 6]))
+        print("8088 reset into the SD boot ROM. COM1 below; Ctrl-] quits.\n")
+        return serve(br, a, disk, disk_size)
     if a.cmd == "serve":
         print(f"serving {a.disk} ({disk_size // 512} sectors) to the running 8088. COM1 below; Ctrl-] quits.\n")
         return serve(br, a, disk, disk_size)
@@ -569,6 +580,16 @@ def main():
     sub.add_parser("board")
     p = sub.add_parser("leds"); p.add_argument("value")
     p = sub.add_parser("post"); p.add_argument("value", type=num)
+    p = sub.add_parser("sdflash"); p.add_argument("--image")
+    p.add_argument("--start", type=num, default=0, help="resume: skip image sectors below this LBA")
+    p.add_argument("--baud", type=int, default=0)
+    p = sub.add_parser("sdboot")
+    p.add_argument("--disk", default=os.path.expanduser(
+        "~/.cache/onechip8088/elks/v0.9.2/hd32mbr-minix.img"), help=argparse.SUPPRESS)
+    p.add_argument("--baud", type=int, default=0)
+    p.add_argument("--cc", type=int, default=0)
+    p.add_argument("--seconds", type=float, default=0)
+    p.add_argument("--screen-every", type=float, default=0)
     sub.add_parser("sdinfo")
     p = sub.add_parser("sdread"); p.add_argument("lba", type=num)
     p.add_argument("-n", type=num, default=1); p.add_argument("-o", dest="out")
@@ -673,6 +694,55 @@ def main():
                     time.sleep(0.05)
         except KeyboardInterrupt:
             pass
+    elif a.cmd == "sdflash":
+        sys.path.insert(0, os.path.join(here, "..", "tools"))
+        import mksd
+        fw = mksd.blob()
+        nfw = len(fw) // 512
+        if a.baud:
+            set_baud(br, Esp(br.ip, os.environ.get("ONECHIP_OTA_PASS")), a.baud)
+        br.write(BOARD + 8, b"\x06")                # hold the 8088 (overlay on): the SPI bus is ours
+        sd = SdCard(br)
+
+        def put(lba, data):                         # a write, retried after a re-init
+            for tries in range(4):
+                try:
+                    return sd.write(lba, data)
+                except (SdError, BridgeError) as e:
+                    if tries == 3:
+                        raise SdError(f"{e} (after 3 retries)")
+                    print(f"  LBA {lba}: {e}; retrying", flush=True)
+                    time.sleep(0.2)
+                    sd.init()
+        try:
+            sd.init()
+            print(f"card: SD v{sd.version} {'SDHC' if sd.sdhc else 'SDSC'}, {sd.blocks()} sectors")
+            t0 = time.monotonic()
+            if a.image:
+                img = open(a.image, "rb").read()
+                if img[510:512] != b"\x55\xAA":
+                    sys.exit(f"{a.image}: no MBR signature")
+                secs = [i for i in range(len(img) // 512)
+                        if (i == 0 or i > nfw) and i >= a.start and any(img[i * 512:(i + 1) * 512])]
+                print(f"writing {len(secs)} non-empty sectors of {a.image}")
+                for k, i in enumerate(secs):
+                    put(i, img[i * 512:(i + 1) * 512])
+                    if k % 500 == 0 and k:
+                        el = time.monotonic() - t0
+                        print(f"  {k}/{len(secs)}, {el:.0f} s, about {el / k * (len(secs) - k):.0f} s left",
+                              flush=True)
+                if a.start == 0 and sd.read(0) != img[:512]:
+                    sys.exit("verify of the MBR failed")
+            print(f"writing the firmware to LBA 1-{nfw}")
+            for k in range(nfw):
+                put(1 + k, fw[k * 512:(k + 1) * 512])
+            bad = [k + 1 for k in range(nfw) if sd.read(1 + k) != fw[k * 512:(k + 1) * 512]]
+            if bad:
+                sys.exit(f"firmware verify FAILED at LBA {bad[:8]}")
+            print(f"firmware verified ({time.monotonic() - t0:.0f} s). The 8088 is held; "
+                  f"ocb.py sdboot (or a power cycle) boots from the card.")
+        except SdError as e:
+            sys.exit(f"SD: {e}")
     elif a.cmd in ("sdinfo", "sdread", "sdtest"):
         sd = SdCard(br)
         try:
@@ -724,7 +794,7 @@ def main():
                   ", ".join(f"{c:04x}:{i:04x} x{n}" for (c, i), n in sorted(seen.items())))
         else:
             br.write(BOARD + 8, bytes([0x03 if a.action == "run" else 0x02]))
-    elif a.cmd in ("boot", "serve"):
+    elif a.cmd in ("boot", "serve", "sdboot"):
         boot(br, a)
     elif a.cmd == "baud":
         esp = Esp(br.ip, os.environ.get("ONECHIP_OTA_PASS"))

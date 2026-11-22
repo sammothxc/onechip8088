@@ -1,4 +1,10 @@
-// Whole-SoC simulation (rtl/soc.v) with the SDRAM model behind the real controller. It plays the
+// Whole-SoC simulation (rtl/soc.v) with the SDRAM model behind the real controller.
+//
+// Two modes:
+//   default    link boot, as ocb.py boot: hold the CPU, (BIOS + link-disk ROM preloaded into
+//              SDRAM), release it with the boot ROM overlay off, serve the link disk.
+//   +sdboot    standalone: nothing preloaded, the CPU starts in the boot ROM by itself and boots
+//              from the SD card model (+sd=path, default build/sdcard.img; tools/mksd.py). It plays the
 // host's part the way host/ocb.py will on hardware, except that the BIOS, the option ROM and
 // link-disk sectors go into the SDRAM model's array directly (through the link they'd cost
 // seconds of simulated time). Through the real link (SLIP frames on the ESP UART pins):
@@ -16,7 +22,7 @@ module tb_soc;
     reg  host_txd = 1'b1;
     wire fpga_txd;
     wire [7:0] led;
-    wire led9, vhs, vvs, sd_clk, sd_mosi, sd_cs_n;
+    wire led9, vhs, vvs, sd_clk, sd_mosi, sd_cs_n, sd_miso;
     wire [5:0] vr, vg, vb, dac_l, dac_r;
     reg  ps2_clk = 1'b1, ps2_data = 1'b1;
 
@@ -28,12 +34,24 @@ module tb_soc;
     soc #(.SDRAM_INIT(200)) dut (
         .clk_21m (clk), .fnr_n (fnr_n), .esp_txd (fpga_txd), .esp_rxd (host_txd),
         .led (led), .led9 (led9), .vga_r (vr), .vga_g (vg), .vga_b (vb), .vga_hs (vhs),
-        .vga_vs (vvs), .sd_clk (sd_clk), .sd_mosi (sd_mosi), .sd_miso (1'b1), .sd_cs_n (sd_cs_n),
+        .vga_vs (vvs), .sd_clk (sd_clk), .sd_mosi (sd_mosi), .sd_miso (sd_miso), .sd_cs_n (sd_cs_n),
         .ps2_clk (ps2_clk), .ps2_data (ps2_data), .dip (8'hFF), .dac_l (dac_l), .dac_r (dac_r),
         .sdram_clk (s_clk), .sdram_cke (s_cke), .sdram_cs_n (s_cs_n), .sdram_ras_n (s_ras_n),
         .sdram_cas_n (s_cas_n), .sdram_we_n (s_we_n), .sdram_ba (s_ba), .sdram_a (s_a),
         .sdram_ldqm (s_ldqm), .sdram_udqm (s_udqm), .sdram_dq (s_dq)
     );
+
+    sdcard_model #(.SDHC(0)) card (.sclk (sd_clk), .cs_n (sd_cs_n), .mosi (sd_mosi), .miso (sd_miso));
+    reg [8*256-1:0] sd_path;
+    integer sdfd, sd_bytes = 0;
+    reg sdboot;
+    initial begin
+        sdboot = $test$plusargs("sdboot");
+        if (!$value$plusargs("sd=%s", sd_path)) sd_path = "build/sdcard.img";
+        sdfd = $fopen(sd_path, "rb");
+        if (sdfd != 0) begin sd_bytes = $fread(card.mem, sdfd); $fclose(sdfd); end
+        $display("SD card: %0d bytes from %0s%0s", sd_bytes, sd_path, sdboot ? " (standalone SD boot)" : "");
+    end
 
     sdram_model ram (
         .clk (s_clk), .cke (s_cke), .cs_n (s_cs_n), .ras_n (s_ras_n), .cas_n (s_cas_n),
@@ -74,8 +92,10 @@ module tb_soc;
         for (i = 0; i < (1 << 19); i = i + 1) ram.mem[i] = 16'h0000;
         $readmemh("build/bios.hex", bios);
         $readmemh("build/linkdisk.hex", rom);
-        for (i = 0; i < 16384; i = i + 1) poke(20'hFC000 + i, bios[i]);
-        for (i = 0; i < 2048; i = i + 1)  poke(20'hC8000 + i, rom[i]);
+        if (!$test$plusargs("sdboot")) begin
+            for (i = 0; i < 16384; i = i + 1) poke(20'hFC000 + i, bios[i]);
+            for (i = 0; i < 2048; i = i + 1)  poke(20'hC8000 + i, rom[i]);
+        end
     end
 
     // ---------------------------------------------------------------- link: host side
@@ -391,15 +411,20 @@ module tb_soc;
         #500 fnr_n = 1'b1;
         wait (dut.mready === 1'b1);
         repeat (100) @(posedge clk);
-        $display("[%0d ms] SDRAM ready; releasing the CPU over the link", now_ms(0));
-        board_write(8'h08, 8'h03);              // run, turbo
-        wait (dut.cpu_run === 1'b1);
-        $display("[%0d ms] CPU running", now_ms(0));
+        if (sdboot)
+            $display("[%0d ms] SDRAM ready; the CPU starts in the boot ROM", now_ms(0));
+        else begin
+            $display("[%0d ms] SDRAM ready; holding the CPU, then releasing it over the link", now_ms(0));
+            board_write(8'h08, 8'h02);          // hold (turbo, overlay off)
+            board_write(8'h08, 8'h03);          // run
+            $display("[%0d ms] CPU running from the BIOS", now_ms(0));
+        end
         wait (cyc >= ms * 42955);
-        $display("[%0d ms] end; POST %02h, CS:IP %04h:%04h, %0d disk requests, %0d COM1 bytes, %0d polls, SDRAM violations %0d",
+        $display("[%0d ms] end; POST %02h, CS:IP %04h:%04h, %0d disk requests, %0d COM1 bytes, %0d polls, SD %0d reads %0d writes, SDRAM violations %0d",
                  now_ms(0), dut.post, dut.pc.cpu.biu.biu_register_cs, dut.pc.cpu.biu.pfq_addr_out,
-                 reqs, com_bytes, polls, ram.errors);
+                 reqs, com_bytes, polls, card.reads, card.writes, ram.errors);
         dump_screen;
+        if ($test$plusargs("history")) dump_ring;
         $finish;
     end
 endmodule

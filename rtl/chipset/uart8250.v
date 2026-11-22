@@ -30,7 +30,7 @@ module uart8250 (
 );
     reg [7:0] ier, lcr, mcr, scr, dll, dlm;
     reg       oe, thre_int;
-    reg [7:0] fifo [0:15];
+    (* ramstyle = "logic" *) reg [7:0] fifo [0:15] /* synthesis ramstyle = "logic" */;
     reg [3:0] fw, fr;
     reg [4:0] fn;
 

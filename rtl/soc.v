@@ -6,15 +6,24 @@
 //                                                 xt_core --+                board registers
 //   keyboard MCU -> ps2_rx -> kbd_xlat (set 2 -> 1) -> PPI      VRAM -> cga_text -> LCD
 //
-// The CPU is held in reset until the host sets "run" (board register 8, bit 0), after loading
-// the BIOS (FC000) and the link-disk option ROM (C8000) into SDRAM. While it runs, the video
-// takes the CPU's CRTC state; before that, the bridge's video registers (space 2), so the host
-// can still draw. The host also serves link-disk requests (board registers 10h-1Bh) and
-// carries COM1 on link channel 1. Board registers are in docs/link-protocol.md.
+// Two ways to start the PC:
+//   standalone: at power-up the CPU starts by itself (once SDRAM is ready) in the 1 KB boot ROM,
+//     overlaid on FFC00-FFFFF (fw/sdboot.asm). It loads the BIOS and the SD disk ROM from the SD
+//     card's MBR gap, switches the overlay off (port 2C3h) and jumps to the BIOS.
+//   from the host: ocb.py boot holds the CPU (board register 8), loads the BIOS and the
+//     link-disk ROM itself, clears the overlay and releases it; then it serves link-disk
+//     requests (board registers 10h-1Bh).
+// While the CPU runs, the video takes its CRTC state; while it's held, the bridge's video
+// registers (space 2). COM1 is link channel 1. The CPU owns the SD card's SPI bus while it runs
+// (ports 2C0h-2C3h); the bridge's SPI operation is for when it's held.
 //
 // LEDs, status mode (physical labels count from 1):
 //   LED1 SDRAM ready  LED2 frame in  LED3 frame out  LED4 bad frame (sticky)  LED5 baud trial
 //   LED6 keystroke  LED7 disk request  LED8 CPU running     LED9 heartbeat
+`ifndef BOOTROM_HEX
+`define BOOTROM_HEX "../../rtl/bootrom/sdboot.hex"
+`endif
+
 module soc #(
     parameter SDRAM_INIT = 16384         // SDRAM power-up wait in clocks (simulation shortens it)
 ) (
@@ -87,9 +96,10 @@ module soc #(
         else         prst_pipe <= {prst_pipe[0], 1'b0};
     wire prst = prst_pipe[1];
 
-    reg        cpu_run, cpu_turbo;
+    reg        cpu_run, cpu_turbo, boot_overlay;
     reg [7:0]  cpu_ccdiv;
-    wire       cpu_rst = rst || !cpu_run;
+    wire       mready;
+    wire       cpu_rst = rst || !cpu_run || !mready;
 
     // 1.193182 MHz PIT tick: 42.95 MHz / 36
     reg [5:0] tdiv;
@@ -144,7 +154,7 @@ module soc #(
     wire       crx_valid;
     wire [7:0] crx_data;
 
-    (* ramstyle = "logic" *) reg [7:0] ctxq [0:15];
+    (* ramstyle = "logic" *) reg [7:0] ctxq [0:15] /* synthesis ramstyle = "logic" */;
     reg [3:0] ctx_w, ctx_r;
     reg [4:0] ctx_n;
     wire      ctx_push = com_tx_valid && ctx_n != 5'd16;
@@ -163,7 +173,7 @@ module soc #(
     end
 
     // ---------------------------------------------------------------- bridge
-    wire        b_mreq, b_mwe, b_mack, mready, trial;
+    wire        b_mreq, b_mwe, b_mack, trial;
     wire [7:0]  b_mspace;
     wire [23:0] b_maddr;
     wire [15:0] b_mwdata;
@@ -172,13 +182,19 @@ module soc #(
     wire        spi_cs, spi_start, spi_done, spi_busy;
     wire [15:0] mrdata;
 
-    spi_master spi (.clk (clk), .rst_n (~rst), .clk_div (spi_div), .start (spi_start),
-                    .tx (spi_tx), .rx (spi_rx), .busy (spi_busy), .done (spi_done),
+    // SD card SPI: the CPU's port (2C0h-2C3h) while it runs, the bridge otherwise
+    reg  [7:0]  cspi_div, cspi_tx;
+    reg         cspi_cs, cspi_start;
+    wire        own_cpu = cpu_run;
+    spi_master spi (.clk (clk), .rst_n (~rst), .clk_div (own_cpu ? cspi_div : spi_div),
+                    .start (own_cpu ? cspi_start : spi_start), .tx (own_cpu ? cspi_tx : spi_tx),
+                    .rx (spi_rx), .busy (spi_busy), .done (spi_done),
                     .sclk (sd_clk), .mosi (sd_mosi), .miso (sd_miso));
-    assign sd_cs_n = ~spi_cs;
+    assign sd_cs_n = ~(own_cpu ? cspi_cs : spi_cs);
 
     bridge #(.AW(AW), .DESIGN_ID(8'd2)) br (
         .clk (clk), .rst (rst), .frame_ok (frame_ok), .frame_len (frame_len), .busy (busy),
+        // (spi_done/spi_busy are shared; the bridge only drives SPI while the CPU is held)
         .buf_raddr (buf_raddr), .buf_rdata (buf_rdata),
         .tx_valid (tx_valid), .tx_data (tx_data), .tx_last (tx_last), .tx_ready (tx_ready),
         .tx_idle (tx_idle), .uart_busy (ut_busy), .div (div), .trial (trial),
@@ -216,6 +232,30 @@ module soc #(
     wire        spk;
     wire [7:0]  xt_post;
     wire [15:0] cpu_cs, cpu_ip;
+    wire        dev_cs, dev_wr, dev_rd;
+    wire [3:0]  dev_a;
+    wire [7:0]  dev_din;
+    reg  [7:0]  dev_dout;
+
+    // onechip devices at 2C0h:
+    //   2C0  SPI data: a write sends the byte (and receives one); a read returns the last byte.
+    //        Both wait (the I/O cycle stalls) while a byte is still shifting.
+    //   2C4  read: the last byte, and clock in the next one (sends FF): block reads are
+    //        IN/STOSB/LOOP.  (Also waits.)
+    //   2C1  read: bit 0 busy;  write: bit 0 = card select (1 = CS low)
+    //   2C2  SPI clock divider (SCLK = 42.95 MHz / (2 x n)); 54 = 398 kHz, 2 = 10.7 MHz
+    //   2C3  bit 0 boot ROM overlay (power-up 1; writing 0 hands FFC00-FFFFF back to SDRAM and
+    //        write-protects C0000-FFFFF);  read: bit 0 overlay
+    wire dev_data = (dev_a == 4'd0) || (dev_a == 4'd4);
+    wire dev_wait = dev_cs && dev_data && (spi_busy || cspi_start);
+    always @* begin
+        case (dev_a[1:0])
+            2'd0: dev_dout = spi_rx;                 // 2C0 and 2C4
+            2'd1: dev_dout = {7'd0, spi_busy | cspi_start};
+            2'd2: dev_dout = cspi_div;
+            default: dev_dout = {7'd0, boot_overlay};
+        endcase
+    end
     wire        ld_req;
     wire [7:0]  ld_cmd, ld_count;
     wire [31:0] ld_lba;
@@ -230,6 +270,7 @@ module soc #(
 
     xt_core pc (
         .clk (clk), .rst (cpu_rst), .tick_pit (tick_pit), .turbo (cpu_turbo), .cc_div (cpu_ccdiv),
+        .boot_overlay (boot_overlay),
         .m_req (c_mreq), .m_we (c_mwe), .m_space (c_mspace), .m_addr (c_maddr),
         .m_wdata (c_mwdata), .m_be (c_mbe), .m_ack (c_mack), .m_rdata (mrdata),
         .kb_valid (x1_valid), .kb_code (x1_data), .kb_ready (x1_ready), .spk (spk),
@@ -239,11 +280,17 @@ module soc #(
         .crt_cur_end (crt_ce), .crt_ctl (crt_ctl), .vid_vblank (vbl_s[1]), .vid_blank (blk_s[1]),
         .ld_req (ld_req), .ld_cmd (ld_cmd), .ld_lba (ld_lba), .ld_count (ld_count),
         .ld_addr (ld_addr), .ld_done (ld_done), .ld_err (ld_err),
-        .dev_cs (), .dev_a (), .dev_wr (), .dev_rd (), .dev_din (), .dev_dout (8'hFF),
+        .dev_cs (dev_cs), .dev_a (dev_a), .dev_wr (dev_wr), .dev_rd (dev_rd), .dev_din (dev_din),
+        .dev_dout (dev_dout), .dev_wait (dev_wait),
         .irq_ext (6'd0), .post (xt_post), .cpu_halted_dbg (), .dbg_cs (cpu_cs), .dbg_ip (cpu_ip)
     );
 
-    assign dac_l = spk ? 6'h24 : 6'h1C;
+    reg [7:0] dip_s0, dip_s;
+    always @(posedge clk) begin dip_s0 <= dip; dip_s <= dip_s0; end
+    // PC speaker volume from the DIP switches (as shipped they read 1; flipped = 0):
+    //   SW1 flipped: mute   SW2 flipped: full volume (+-4 around mid-scale)   default: +-2
+    wire [5:0] spk_amp = !dip_s[0] ? 6'd0 : !dip_s[1] ? 6'd4 : 6'd2;
+    assign dac_l = spk ? 6'h20 + spk_amp : 6'h20 - spk_amp;
     assign dac_r = dac_l;
 
     // ---------------------------------------------------------------- memory arbiter
@@ -293,6 +340,12 @@ module soc #(
     wire [15:0] vram_a_q, vram_b_q;
     wire [10:0] vram_b_addr;
 
+    // 1 KB boot ROM (space 4: CPU reads of FFC00-FFFFF while the overlay is on)
+    reg [15:0] brom [0:511];
+    reg [15:0] brom_q;
+    initial $readmemh(`BOOTROM_HEX, brom);
+    always @(posedge clk) brom_q <= brom[maddr[8:0]];
+
     vram vr (.clka (clk), .addra (maddr[10:0]), .dina (mwdata),
              .wea ((l_go && mwe && mspace == 8'd1) ? mbe : 2'b00), .douta (vram_a_q),
              .clkb (pclk), .addrb (vram_b_addr), .doutb (vram_b_q));
@@ -307,13 +360,11 @@ module soc #(
 
     reg [7:0] led_val, post_host;
     reg [1:0] led_mode;
-    reg [7:0] dip_s0, dip_s;
-    always @(posedge clk) begin dip_s0 <= dip; dip_s <= dip_s0; end
     wire [7:0] post = cpu_run ? xt_post : post_host;
 
     // Board registers (space 3), word index maddr[7:0] (byte offset = 2 x word):
     //   0: LED value, LED mode   1: DIP (r), POST   2: kbd waiting, kbd dropped
-    //   4: CPU control (bit 0 run, bit 1 turbo), cc_div
+    //   4: CPU control (bit 0 run, bit 1 turbo, bit 2 boot ROM overlay), cc_div
     //   8: link disk: status (r: bit 0 request; w: bit 0 done, bit 1 error), command
     //   9-10: LBA   11: count   12-13: buffer address (20 bits)
     //   14: CPU CS   15: CPU IP (the prefetch pointer: a few bytes ahead), for debugging
@@ -326,7 +377,7 @@ module soc #(
             4'd0:  b_rd = {6'd0, led_mode, led_val};
             4'd1:  b_rd = {post, dip_s};
             4'd2:  b_rd = {kb_drops, 3'd0, kb_n};
-            4'd4:  b_rd = {cpu_ccdiv, 6'd0, cpu_turbo, cpu_run};
+            4'd4:  b_rd = {cpu_ccdiv, 5'd0, boot_overlay, cpu_turbo, cpu_run};
             4'd8:  b_rd = {ld_cmd, 7'd0, ld_req};
             4'd9:  b_rd = ld_lba[15:0];
             4'd10: b_rd = ld_lba[31:16];
@@ -344,8 +395,20 @@ module soc #(
         if (rst) begin
             kb_w <= 4'd0; kb_r <= 4'd0; kb_n <= 5'd0; kb_drops <= 8'd0; kb_hold <= 9'd0;
             led_val <= 8'd0; led_mode <= 2'd0; post_host <= 8'd0;
-            cpu_run <= 1'b0; cpu_turbo <= 1'b1; cpu_ccdiv <= 8'd6; ld_err <= 1'b0;
+            cpu_run <= 1'b1; cpu_turbo <= 1'b1; cpu_ccdiv <= 8'd6; ld_err <= 1'b0;
+            boot_overlay <= 1'b1;               // standalone: start in the SD boot ROM
+            cspi_div <= 8'd54; cspi_tx <= 8'hFF; cspi_cs <= 1'b0; cspi_start <= 1'b0;
         end else begin
+            // CPU side of the SPI port and the overlay switch
+            cspi_start <= 1'b0;
+            if (dev_rd && dev_a == 4'd4) begin cspi_tx <= 8'hFF; cspi_start <= 1'b1; end
+            if (dev_wr) case (dev_a[1:0])
+                2'd0: begin cspi_tx <= dev_din; cspi_start <= 1'b1; end   // (dev_wait held it until idle)
+                2'd1: cspi_cs  <= dev_din[0];
+                2'd2: cspi_div <= (dev_din == 8'd0) ? 8'd1 : dev_din;
+                default: boot_overlay <= dev_din[0];
+            endcase
+            if (!cpu_run) cspi_cs <= 1'b0;
             if (kb_pop)
                 kb_hold <= (kb_n != 5'd0) ? {1'b1, kb_mem[kb_r]} : 9'd0;
             if (kb_valid && kb_n != 5'd16) begin
@@ -368,7 +431,9 @@ module soc #(
                 4'd1: if (mbe[1]) post_host <= mwdata[15:8];
                 4'd2: if (mbe[1]) kb_drops <= 8'd0;
                 4'd4: begin
-                    if (mbe[0]) begin cpu_run <= mwdata[0]; cpu_turbo <= mwdata[1]; end
+                    if (mbe[0]) begin
+                        cpu_run <= mwdata[0]; cpu_turbo <= mwdata[1]; boot_overlay <= mwdata[2];
+                    end
                     if (mbe[1]) cpu_ccdiv <= (mwdata[15:8] == 8'd0) ? 8'd1 : mwdata[15:8];
                 end
                 4'd8: if (mbe[0] && mwdata[0]) begin ld_done <= 1'b1; ld_err <= mwdata[1]; end
@@ -419,7 +484,8 @@ module soc #(
             l_ack   <= 1'b1;
             l_rdata <= (mspace == 8'd1) ? vram_a_q :
                        (mspace == 8'd2) ? v_rd :
-                       (mspace == 8'd3) ? b_rd : 16'hFFFF;
+                       (mspace == 8'd3) ? b_rd :
+                       (mspace == 8'd4) ? brom_q : 16'hFFFF;
         end
     end
 

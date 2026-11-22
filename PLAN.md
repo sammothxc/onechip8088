@@ -64,7 +64,7 @@ set, so it needs 31 of the 52 M4K blocks.
 | SD card (SPI) | SCK 63, MOSI/CMD 64, MISO/DAT0 62, CS/DAT3 65 | DAT1 61 and DAT2 66 are unused. |
 | Audio 6-bit DACs | R 115–120; L 105–108, 113, 114 | |
 | LEDs | 43–50, plus LED9 on 240 | |
-| DIP switches | 53–60 | Physical SW1 = pin 53. |
+| DIP switches | 53–60 | Physical SW1 = pin 53. ON (up) reads 1. SW3 (pin 55) also drives the LCD scaler's scanline effect (OFF = scanlines), so the design doesn't use it. Plan: SW1 = turbo. |
 | FN+R reset (from the MCU, active-low) | 153 | |
 | **ESP-01S UART** | **FPGA TX → ESP RXD: 236 (net USBN1). ESP TXD → FPGA RX: 237 (net USBP1).** | 10k pull-downs on both. |
 | USB-A port | D+ 239 (USBP2), D− 238 (USBN2) | 33 Ω series resistors. |
@@ -228,7 +228,7 @@ backends:
   never touches the SD card.
 - **SD (standalone):** single-block SPI reads and writes (CMD17/CMD24) from the ROM, using your 05-sdcard
   init sequence: CMD0, CMD8, ACMD41, CMD58, with the SDHC flag.
-- **Selection:** a DIP switch, or a "host present" flag.
+- **Selection:** the power-up path is SD; `ocb.py boot` takes over for link-disk development.
 
 ELKS uses the stock `bioshd` driver. Later, a native `ssd-sd.c` SPI backend (`spi-onechip.S`) is an
 upstreamable ELKS change.
@@ -327,7 +327,8 @@ Each milestone ends on real hardware.
   - `ocb.py keys` decodes live keystrokes.
   - The keyboard MCU sends set 2 with `e0` extended keys and typematic repeat. One key (likely
     Fn) sends code `00`.
-  - The DIPs are active-low: ON reads 0, SW1 = bit 0.
+  - The DIPs read 1 when ON (up) and 0 when OFF (down); SW1 = bit 0. (Corrected 2026-11-22;
+    this first said active-low.)
   - The POST register drives the LEDs in LED mode 1; the CPU takes it over in M2/M3.
 - **M1 exit met 2026-11-22:** all 32 MB pass memtest, the host draws on the LCD, SD sectors
   read and write, and keystrokes are seen.
@@ -354,6 +355,20 @@ keyboard.**
 - Key bug fixed on the way: `biu_sync` let a code prefetch overwrite `BIU_RETURN_DATA` before the
   EU read it, so any memory latency or contention corrupted data loads. `tb_sst` now accepts
   `+waits=N` and passes the same at 0-31 wait states.
+
+**M4 met 2026-11-22: power-on to an ELKS login from the SD card, with no host involved.**
+- At power-up the CPU starts by itself in a 1 KB boot ROM (`fw/sdboot.asm`, built into the
+  bitstream, overlaid on FFC00-FFFFF). It initializes the card, reads the header at LBA 1, loads
+  the BIOS (FC000) and `fw/sdrom.asm` (C8000, INT 13h on the card), switches the overlay off from a
+  RAM trampoline (port 2C3h) and jumps to the BIOS. Card errors re-initialize and retry 3 times.
+- CPU SPI port at 2C0h-2C4h. The I/O cycle waits while a byte shifts; 2C4h returns a byte and
+  clocks the next one in, so a sector read is IN/STOSB/LOOP: ~3.3 ms per sector, ~150 KB/s.
+- Card layout: the firmware sits in the MBR gap (LBA 1-37), so any image whose first partition
+  starts at LBA 38 or later works. `tools/mksd.py` builds a card image; `ocb.py sdflash [--image]`
+  writes the card over the link (~13 KB/s, round-trip bound; `--start` resumes); `ocb.py sdboot`
+  resets into the boot ROM. `ocb.py boot` (link disk) still works: it turns the overlay off.
+- `sim/sdcard_model.v` + `vsoc +sdboot` simulate the whole standalone boot.
+- ELKS 0.9.2 reached login on 5 of 5 resets and on a cold power cycle. LEs ~6,000 (50%).
 
 **M3: 8088 on hardware.**
 - The same RTL on the board. The BIOS is uploaded over Wi-Fi and ELKS boots from the host image.

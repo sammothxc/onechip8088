@@ -24,7 +24,7 @@ PROBE_SRC := tb_probe.v sys_pll_sim.v sdram_model.v $(RTL)/probe.v $(RTL)/uart_r
              $(RTL)/bridge.v $(RTL)/sdram.v $(RTL)/video/timing.v $(RTL)/video/vram.v \
              $(RTL)/video/cga_text.v $(RTL)/spi_master.v $(RTL)/ps2_rx.v
 # init files are relative to the Quartus project dir by default; point them at rtl/ from here
-VIDEO_DEFS := -DSIM -DVRAM_LO_HEX='"../rtl/video/vram_lo.hex"' -DVRAM_HI_HEX='"../rtl/video/vram_hi.hex"' \
+VIDEO_DEFS := -DSIM -DBOOTROM_HEX='"../rtl/bootrom/sdboot.hex"' -DVRAM_LO_HEX='"../rtl/video/vram_lo.hex"' -DVRAM_HI_HEX='"../rtl/video/vram_hi.hex"' \
               -DFONT_HEX='"../rtl/video/font_cp437.hex"'
 
 build/probe.vvp: $(PROBE_SRC) | build
@@ -83,7 +83,7 @@ vxt: build/vxt/vxt build/bios.hex build/linkdisk.hex build/disk.img
 	./build/vxt/vxt $(XT_ARGS)
 
 # Whole SoC (rtl/soc.v) with the SDRAM model, playing the host over the link (Verilator)
-SOC_SRC := sys/tb_soc.v sys_pll_sim.v sdram_model.v $(RTL)/soc.v $(RTL)/uart_rx.v $(RTL)/uart_tx.v \
+SOC_SRC := sys/tb_soc.v sys_pll_sim.v sdram_model.v sdcard_model.v $(RTL)/soc.v $(RTL)/uart_rx.v $(RTL)/uart_tx.v \
            $(RTL)/crc16.v $(RTL)/link_rx.v $(RTL)/link_tx.v $(RTL)/bridge.v $(RTL)/sdram.v \
            $(RTL)/spi_master.v $(RTL)/ps2_rx.v $(RTL)/kbd_xlat.v $(RTL)/video/timing.v \
            $(RTL)/video/vram.v $(RTL)/video/cga_text.v $(RTL)/chipset/xt_core.v \
@@ -92,7 +92,10 @@ SOC_SRC := sys/tb_soc.v sys_pll_sim.v sdram_model.v $(RTL)/soc.v $(RTL)/uart_rx.
 build/vsoc/vsoc: $(SOC_SRC) | build
 	$(VERILATOR) $(VFLAGS) --top-module tb_soc $(CPU_DEFS) $(VIDEO_DEFS) --Mdir build/vsoc -o vsoc $(SOC_SRC) > build/vsoc.log 2>&1 || (grep -E "%Error" build/vsoc.log | head -20; false)
 
-vsoc: build/vsoc/vsoc build/bios.hex build/linkdisk.hex build/disk.img
+build/sdcard.img: ../fw/build/sdrom.bin ../fw/build/bios.bin ../tools/mksd.py
+	python3 ../tools/mksd.py $(ELKS_IMG) -o $@
+
+vsoc: build/vsoc/vsoc build/bios.hex build/linkdisk.hex build/disk.img build/sdcard.img
 	./build/vsoc/vsoc $(XT_ARGS)
 
 clean:
