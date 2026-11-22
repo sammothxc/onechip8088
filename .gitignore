@@ -27,3 +27,9 @@ esp/src/secrets.h
 # Host tools
 __pycache__/
 *.pyc
+
+# Simulation output
+sim/build/
+
+# Local Claude Code settings (may hold secrets)
+.claude/settings.local.json

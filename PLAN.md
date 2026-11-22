@@ -267,8 +267,12 @@ Each milestone ends on real hardware.
 **M0: Plumbing.** Mostly your one-time setup.
 - VM: ssh or the watcher, USB redirection, shared folder.
 - Host: `sudo apt install verilator iverilog gtkwave`. Allow Claude's routine commands.
-- ESP: bridge firmware in `esp/` (written). First flash with the USB dongle, OTA from then on.
-- Bitstream: link echo test on pins 236/237.
+- ESP: bridge firmware in `esp/`. **Done 2026-11-22:** flashed over the old ElegantOTA, so the
+  dongle wasn't needed. It's at `onechip-esp.local`.
+- Bitstream: `quartus/linktest`. **Done 2026-11-22:** the ESP is on 236 (TX) / 237 (RX). Echo is
+  clean from 115200 up to 2.93 Mbaud.
+- Hands-off build and flash: `host/fpga.py`. It also works around the clone Blaster holding the
+  FPGA after programming.
 - Fit test: MCL86 and its microcode alone, to get real LE, M4K and Fmax numbers.
 - *Exit:* Claude can build, flash, and exchange bytes with the FPGA over Wi-Fi with nobody touching
   anything.
