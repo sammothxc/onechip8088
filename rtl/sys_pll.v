@@ -1,4 +1,4 @@
-// System clock: 21.47727 MHz crystal x3 = 64.43181 MHz, the one clock domain.
+// System clock from the 21.47727 MHz crystal: x MULT (3 = 64.43181 MHz, 2 = 42.95454 MHz).
 //
 // Hand-copied from the Quartus 11.0 MegaWizard output that already works on this board
 // (onechipbook-dev/03-keyboard/vga65mhz_pll.v). The fitter's PLL summary for that build reports
@@ -10,7 +10,9 @@
 // synopsys translate_off
 `timescale 1 ps / 1 ps
 // synopsys translate_on
-module sys_pll (
+module sys_pll #(
+    parameter MULT = 3
+) (
     input  wire inclk0,
     output wire c0,
     output wire locked
@@ -60,7 +62,7 @@ module sys_pll (
     defparam
         altpll_component.clk0_divide_by          = 1,
         altpll_component.clk0_duty_cycle         = 50,
-        altpll_component.clk0_multiply_by        = 3,
+        altpll_component.clk0_multiply_by        = MULT,
         altpll_component.clk0_phase_shift        = "0",
         altpll_component.compensate_clock        = "CLK0",
         altpll_component.inclk0_input_frequency  = 46561,

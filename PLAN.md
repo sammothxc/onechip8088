@@ -31,9 +31,14 @@ set, so it needs 31 of the 52 M4K blocks.
 
 ## Principles (the "least painful" part)
 
-1. **One clock domain.** 21.47727 MHz × 3 = **64.43 MHz**, the clock your 1024×768 video stages already
-   use. The CPU bus, PIT, UART and SPI run on clock enables, so there are no clock-domain crossings.
-   This also works out exactly: 64.43 / 54 = 1.193182 MHz (PIT) and 64.43 / 9 = 7.16 MHz (PCXT turbo).
+1. **Two related clocks from one PLL.** The M0 fit test put MCL86's Fmax at 46–48 MHz, so
+   64.43 MHz everywhere is out. The PLL makes both clocks from the same 644.3 MHz VCO:
+   - **System, ×2 = 42.95 MHz:** CPU, chipset, SDRAM, UART, SPI. Clock enables give exact PC rates:
+     /36 = 1.193182 MHz (PIT), /6 = 7.16 MHz, /9 = 4.77 MHz.
+   - **Pixel, ×3 = 64.43 MHz:** only the 1024×768 video your earlier stages already use.
+
+   The one crossing is the dual-clock VRAM (plus a few synchronized control bits), and the clocks
+   are related, so TimeQuest can still analyze it.
 2. **Debug bridge before the CPU.** A hardware block on the Wi-Fi link that can peek and poke memory
    and I/O, hold or reset the CPU, and load firmware. Every later stage is observable from the host.
 3. **Simulate first, with the same tools.** The host tools talk to the Verilator model and to the real
@@ -84,7 +89,8 @@ Cyclone I EP1C12Q240C8 resources:
 ## Architecture
 
 ```
-21.477 MHz ─PLL×3─► 64.43 MHz (everything below is in this one domain)
+21.477 MHz ─PLL─┬─ ×2 = 42.95 MHz: system (CPU, chipset, SDRAM, link)
+                 └─ ×3 = 64.43 MHz: pixel clock (CGA text renderer only)
 
  MCL86 8088 ─┬─ SDRAM ctrl/arbiter ───────────────────────────── 32 MB SDRAM
  (+ wrapper) ├─ VRAM 4 KB (BRAM, dual-port) ─ CGA text renderer ─ VGA ─► LCD scaler
@@ -135,18 +141,18 @@ If it gets tight there are two fallbacks:
 - An 8×8 font, line-doubled: frees 4 blocks.
 - VRAM moved into SDRAM: frees 8 blocks.
 
-### Logic budget (estimates; the M0 fit test replaces these)
+### Logic budget (estimates, except the measured MCL86 row)
 
 | Block | LEs |
 |---|---|
-| MCL86 EU + BIU | ~2–3K |
+| MCL86 EU + BIU (**measured**, M0 fit test) | 1.65K |
 | PIC + PIT + PPI/keyboard | ~1–1.5K |
 | SDRAM controller and arbiter | ~0.5K |
 | CRTC and text renderer | ~0.5K |
 | COM1 + framer + debug bridge | ~1K |
 | SPI + SD loader | ~0.6K |
 | Glue | ~0.5K |
-| **Total** | **~6–7.5K of 12,060** |
+| **Total** | **~5.3–6.3K of 12,060** |
 
 ### CPU
 
@@ -155,13 +161,33 @@ If it gets tight there are two fallbacks:
 - **Bus:** a wrapper turns the minimum-mode BIU into a simple synchronous bus: address, data, read,
   write, I/O versus memory, interrupt acknowledge, ready.
 - **Speed:** 4.77 MHz-equivalent or 7.16 MHz, selected by DIP switch. ELKS doesn't care.
-- **Open question:** Fmax of the execution unit at 64 MHz on a C8-grade Cyclone I. If it falls short,
-  run it on a half-rate enable with multicycle constraints. The fit test tells us.
+- **Fit test (M0, `quartus/mcl86_fit`):**
+  - 1,650 LEs for EU + BIU, plus 31 M4K for the microcode (bit 31 is never used).
+  - Fmax 48.25 MHz when constrained to 64.43 MHz (fails). At 42.95 MHz it meets timing with
+    +1.77 ns slack (Fmax 46.49 MHz, an 8% margin).
+  - The worst path is microcode ROM → operand mux → ALU → register file. That's inherent to a
+    one-microinstruction-per-clock design, and we keep eu.v unmodified.
+  - If a fuller chip eats the 8% margin: run the CPU on a half-rate enable with multicycle
+    constraints (21.5 MHz core), or pipeline the ROM output (an eu.v change).
+- **Open question for M1:** does the microcode keep up at 6 core clocks per 8088 clock? If not, the
+  CPU just runs slower than a real 8088 at that rate, which ELKS tolerates. Measure it with a cycle
+  counter in simulation.
 - **If it misbehaves:** run the MIT-licensed SingleStepTests/8088 vectors against it in Verilator.
 - **Fallbacks:**
   - s80x86: an 80186 core (GPL-3). It's SystemVerilog, so it would need sv2v. Its microcode is much
     smaller.
-  - Next186: fit and license unverified.
+  - **Next186** (TODO, the user's suggestion 2026-11-22): an 80186-compatible core that isn't
+    cycle-accurate but does far more per clock than the microcoded MCL86. ELKS needs neither
+    cycle accuracy nor real 8088 bus timing. Its timing loops are calibrated, and it can be
+    built for 186 instructions. So Next186 could be the "fast" CPU option, swappable behind the
+    same bus wrapper. To check:
+    - license;
+    - LE count on Cyclone I. It has no DSP blocks, so Next186's hardware multiplier/divider lands
+      in logic;
+    - whether its bus (built around a cache/SDRAM in the original SoC) fits our arbiter;
+    - Fmax at 42.95 MHz.
+
+    Do a fit test like `quartus/mcl86_fit`.
 
 ### Chipset
 
@@ -273,7 +299,8 @@ Each milestone ends on real hardware.
   clean from 115200 up to 2.93 Mbaud.
 - Hands-off build and flash: `host/fpga.py`. It also works around the clone Blaster holding the
   FPGA after programming.
-- Fit test: MCL86 and its microcode alone, to get real LE, M4K and Fmax numbers.
+- Fit test: **done 2026-11-22**: 1,650 LEs, 31 M4K, Fmax ~47 MHz, hence the 42.95 MHz system
+  clock (see CPU).
 - *Exit:* Claude can build, flash, and exchange bytes with the FPGA over Wi-Fi with nobody touching
   anything.
 

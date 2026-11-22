@@ -1,0 +1,5 @@
+QUARTUS_VERSION = "11.0"
+
+# Revisions
+
+PROJECT_REVISION = "mcl86_fit"

@@ -33,3 +33,7 @@ sim/build/
 
 # Local Claude Code settings (may hold secrets)
 .claude/settings.local.json
+
+# Fit-test projects are for their reports, not for flashing
+quartus/mcl86_fit/*.sof
+quartus/mcl86_fit/*.pof
