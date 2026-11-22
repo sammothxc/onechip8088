@@ -10,6 +10,12 @@
                                       the FPGA fills and checks SDRAM itself (default: all 32 MB)
   ocb.py hosttest [-n BYTES]          random bytes written and read back through the link
   ocb.py baud RATE                    move both ends to RATE (FPGA first; it reverts by itself)
+  ocb.py screen                       print the 80x25 text screen (from VRAM)
+  ocb.py text ROW COL STRING [--attr 0x1F]
+                                      write text to the screen (CP437; \\xNN escapes work)
+  ocb.py cls [--attr 0x07]            clear the screen
+
+Address spaces (high byte of ADDR): 0x00 SDRAM, 0x01 VRAM, 0x02 video registers.
 
 Numbers accept 0x prefixes. Changing the rate also changes the ESP's UART over HTTP, which needs
 ONECHIP_OTA_PASS. Standard library only; import it to script the bridge from Python.
@@ -35,6 +41,9 @@ STATUS = {0: "ok", 1: "bad opcode", 2: "bad length", 3: "bad argument", 4: "SDRA
 MAX_WRITE = 480                     # the FPGA's frame buffer is 512 bytes
 MAX_READ = 4096
 SDRAM_WORDS = 1 << 24
+VRAM = 0x01000000
+VREGS = 0x02000000
+COLS, ROWS = 80, 25
 
 END, ESC, ESC_END, ESC_ESC = 0xC0, 0xDB, 0xDC, 0xDD
 
@@ -243,6 +252,10 @@ def main():
     p = sub.add_parser("hosttest"); p.add_argument("-n", type=num, default=16384)
     p.add_argument("--addr", type=num, default=0x10000)
     p = sub.add_parser("baud"); p.add_argument("rate", type=int)
+    sub.add_parser("screen")
+    p = sub.add_parser("text"); p.add_argument("row", type=int); p.add_argument("col", type=int)
+    p.add_argument("string"); p.add_argument("--attr", type=num, default=0x07)
+    p = sub.add_parser("cls"); p.add_argument("--attr", type=num, default=0x07)
     a = ap.parse_args()
 
     br = Bridge(a.host, a.port)
@@ -293,6 +306,20 @@ def main():
         print(f"hosttest {a.n} bytes at {a.addr:#x}: {'OK' if bad == 0 else f'{bad} BAD'}; "
               f"write {a.n / (t1 - t0) / 1024:.1f} KiB/s, read {a.n / (t2 - t1) / 1024:.1f} KiB/s")
         sys.exit(0 if bad == 0 else 1)
+    elif a.cmd == "screen":
+        start = struct.unpack("<H", br.read(VREGS, 2))[0] & 0x7FF
+        cells = br.read(VRAM, 4096)
+        for r in range(ROWS):
+            row = bytes(cells[((start + r * COLS + c) & 0x7FF) * 2] for c in range(COLS))
+            print(row.decode("cp437").translate({i: "." for i in range(32)}).rstrip())
+    elif a.cmd == "text":
+        raw = a.string.encode("latin-1", "backslashreplace").decode("unicode_escape")
+        data = bytearray()
+        for ch in raw:
+            data += bytes([ord(ch) if ord(ch) < 256 else 0x3F, a.attr])
+        br.write(VRAM + (a.row * COLS + a.col) * 2, bytes(data))
+    elif a.cmd == "cls":
+        br.write(VRAM, bytes([0x20, a.attr]) * (COLS * ROWS))
     elif a.cmd == "baud":
         esp = Esp(br.ip, os.environ.get("ONECHIP_OTA_PASS"))
         ok = set_baud(br, esp, a.rate)

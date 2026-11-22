@@ -36,6 +36,7 @@ module bridge #(
 
     output reg           mreq,
     output reg           mwe,
+    output reg  [7:0]    mspace,            // address byte 3: 0 SDRAM, 1 VRAM, 2 video regs
     output reg  [23:0]   maddr,
     output reg  [15:0]   mwdata,
     output reg  [1:0]    mbe,
@@ -104,7 +105,7 @@ module bridge #(
     reg [3:0]  body_i;
 
     // READ / WRITE
-    reg [24:0] m_addr;                      // byte address
+    reg [31:0] m_addr;                      // {space, byte address}
     reg [15:0] rd_left;
     reg [15:0] rword;
     reg [AW:0] wr_k;
@@ -225,6 +226,7 @@ module bridge #(
             trial_cnt <= {(TRIAL_LOG2+1){1'b0}};
             mreq      <= 1'b0;
             mwe       <= 1'b0;
+            mspace    <= 8'd0;
             maddr     <= 24'd0;
             mwdata    <= 16'd0;
             mbe       <= 2'b11;
@@ -284,17 +286,17 @@ module bridge #(
                             end
                         OP_READ:
                             if (plen != 9) respond(ST_BADLEN, 1'b1, B_IDLE);
-                            else if (!mready) respond(ST_NOTREADY, 1'b1, B_IDLE);
+                            else if (!mready && arg32a[31:24] == 8'd0) respond(ST_NOTREADY, 1'b1, B_IDLE);
                             else begin
-                                m_addr  <= arg32a[24:0];
+                                m_addr  <= arg32a;
                                 rd_left <= arg16b;
                                 respond(ST_OK, arg16b == 16'd0, (arg16b == 16'd0) ? B_IDLE : B_RD_REQ);
                             end
                         OP_WRITE:
                             if (plen < 7) respond(ST_BADLEN, 1'b1, B_IDLE);
-                            else if (!mready) respond(ST_NOTREADY, 1'b1, B_IDLE);
+                            else if (!mready && arg32a[31:24] == 8'd0) respond(ST_NOTREADY, 1'b1, B_IDLE);
                             else begin
-                                m_addr <= arg32a[24:0];
+                                m_addr <= arg32a;
                                 wr_k   <= 7;
                                 state  <= B_WR_NEXT;
                             end
@@ -342,9 +344,10 @@ module bridge #(
 
                 // ---- READ: one SDRAM word per byte (the link is the bottleneck anyway)
                 B_RD_REQ: begin
-                    mreq  <= 1'b1;
-                    mwe   <= 1'b0;
-                    maddr <= m_addr[24:1];
+                    mreq   <= 1'b1;
+                    mwe    <= 1'b0;
+                    mspace <= m_addr[31:24];
+                    maddr  <= m_addr[24:1];
                     state <= B_RD_WAIT;
                 end
                 B_RD_WAIT:
@@ -355,7 +358,7 @@ module bridge #(
                     end
                 B_RD_SEND:
                     if (fire) begin
-                        m_addr  <= m_addr + 25'd1;
+                        m_addr  <= m_addr + 32'd1;
                         rd_left <= rd_left - 16'd1;
                         state   <= (rd_left == 16'd1) ? B_IDLE : B_RD_REQ;
                     end
@@ -373,6 +376,7 @@ module bridge #(
                 B_WR_F2: begin
                     mreq   <= 1'b1;
                     mwe    <= 1'b1;
+                    mspace <= m_addr[31:24];
                     maddr  <= m_addr[24:1];
                     mwdata <= {buf_rdata, buf_rdata};
                     mbe    <= m_addr[0] ? 2'b10 : 2'b01;
@@ -381,7 +385,7 @@ module bridge #(
                 B_WR_WAIT:
                     if (mack) begin
                         mreq   <= 1'b0;
-                        m_addr <= m_addr + 25'd1;
+                        m_addr <= m_addr + 32'd1;
                         wr_k   <= wr_k + 1'b1;
                         state  <= B_WR_NEXT;
                     end
@@ -396,6 +400,7 @@ module bridge #(
                     end else begin
                         mreq   <= 1'b1;
                         mwe    <= 1'b1;
+                        mspace <= 8'd0;
                         maddr  <= mt_addr;
                         mwdata <= lfsr;
                         mbe    <= 2'b11;
@@ -414,9 +419,10 @@ module bridge #(
                         body_i <= 4'd0;
                         respond(ST_OK, 1'b0, B_MT_BODY);
                     end else begin
-                        mreq  <= 1'b1;
-                        mwe   <= 1'b0;
-                        maddr <= mt_addr;
+                        mreq   <= 1'b1;
+                        mwe    <= 1'b0;
+                        mspace <= 8'd0;
+                        maddr  <= mt_addr;
                         state <= B_MT_VW;
                     end
                 B_MT_VW:

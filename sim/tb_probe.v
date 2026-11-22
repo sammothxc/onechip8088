@@ -8,6 +8,8 @@
 //   6. bad length and unknown opcode: error statuses
 //   7. BAUD to div 43, then PING at the new rate commits it
 //   8. BAUD to div 21 that the "ESP" never follows: revert after the trial timeout
+//   9. VRAM (space 1) and video registers (space 2): write, read back; the power-up test card
+//  10. pixels: cell 0 = 'A' white on blue, compared against the font bitmap on the VGA outputs
 // Plus: the SDRAM model must report zero protocol or timing violations, and refresh must run.
 `timescale 1ns/1ps
 module tb_probe;
@@ -19,6 +21,8 @@ module tb_probe;
     wire fpga_txd;
     wire [7:0] led;
     wire led9;
+    wire [5:0] vr, vg, vb;
+    wire       vhs, vvs;
 
     wire        s_clk, s_cke, s_cs_n, s_ras_n, s_cas_n, s_we_n, s_ldqm, s_udqm;
     wire [1:0]  s_ba;
@@ -28,6 +32,7 @@ module tb_probe;
     probe dut (
         .clk_21m (clk), .fnr_n (fnr_n), .esp_txd (fpga_txd), .esp_rxd (host_txd),
         .led (led), .led9 (led9),
+        .vga_r (vr), .vga_g (vg), .vga_b (vb), .vga_hs (vhs), .vga_vs (vvs),
         .sdram_clk (s_clk), .sdram_cke (s_cke), .sdram_cs_n (s_cs_n), .sdram_ras_n (s_ras_n),
         .sdram_cas_n (s_cas_n), .sdram_we_n (s_we_n), .sdram_ba (s_ba), .sdram_a (s_a),
         .sdram_ldqm (s_ldqm), .sdram_udqm (s_udqm), .sdram_dq (s_dq)
@@ -313,6 +318,37 @@ module tb_probe;
         transact(80 * 10 * 43, ok);
         check(ok, "ping after revert answered");
 
+        $display("9. VRAM and video registers");
+        set_hdr(8'h01, 8'h90); put32(32'h01000000); put16(16'd4);          // test card, cell 0-1
+        transact(80 * BYTE_CYC, ok);
+        check(ok && rsp_n == 8, "VRAM read answered");
+        check(rsp[4] == 8'h20 && rsp[5] == 8'h1F, "test card: cell 0 is a blue title-bar space");
+        set_hdr(8'h02, 8'h91); put32(32'h01000000);
+        req[req_n] = 8'h41; req[req_n+1] = 8'h1F; req_n = req_n + 2;     // 'A', white on blue
+        transact(80 * BYTE_CYC, ok);
+        check(ok, "VRAM write answered");
+        set_hdr(8'h01, 8'h92); put32(32'h01000000); put16(16'd2);
+        transact(80 * BYTE_CYC, ok);
+        check(ok && rsp[4] == 8'h41 && rsp[5] == 8'h1F, "VRAM read back");
+        set_hdr(8'h01, 8'h93); put32(32'h02000000); put16(16'd8);
+        transact(80 * BYTE_CYC, ok);
+        check(ok && rsp_n == 12, "video registers read");
+        check(rsp[4] == 8'h00 && rsp[5] == 8'h00 && rsp[6] == 8'hFF && rsp[7] == 8'h07 &&
+              rsp[8] == 8'd14 && rsp[9] == 8'd15 && rsp[10] == 8'h03, "video register defaults");
+        set_hdr(8'h02, 8'h94); put32(32'h02000006); req[req_n] = 8'h02; req_n = req_n + 1;
+        transact(80 * BYTE_CYC, ok);                                    // blink off, video on
+        set_hdr(8'h01, 8'h95); put32(32'h02000006); put16(16'd1);
+        transact(80 * BYTE_CYC, ok);
+        check(ok && rsp[4] == 8'h02, "video control register write");
+
+        $display("10. pixels of cell 0 ('A', white on blue)");
+        pix_check = 1;
+        wait (pix_done);
+        check(pix_bad == 0 && pix_seen == 128, "cell 0 pixels match the font");
+        $display("  checked %0d pixels, %0d wrong; hsync pulses per frame %0d", pix_seen, pix_bad,
+                 hs_count);
+        check(hs_count == 806, "806 lines per frame");
+
         $display("SDRAM model: %0d reads, %0d writes, %0d refreshes, %0d violations",
                  ram.reads, ram.writes, ram.refreshes, ram.errors);
         check(ram.errors == 0, "SDRAM protocol/timing violations");
@@ -322,6 +358,41 @@ module tb_probe;
         if (errors == 0) $display("PASS");
         else $display("FAILED: %0d error(s)", errors);
         $finish;
+    end
+
+    // ---------------------------------------------------------------- pixel checker
+    // rgb registered at a pixel clock edge belongs to the timing coordinates 4 cycles earlier;
+    // sampling at the next edge makes that 5 (h[4]).
+    reg [7:0]  fontrom [0:4095];
+    initial $readmemh("../rtl/video/font_cp437.hex", fontrom);
+    reg [10:0] hx [0:4];
+    reg [9:0]  hy [0:4];
+    reg        pix_check = 0, pix_done = 0, armed = 0;
+    integer    pix_seen = 0, pix_bad = 0, hs_count = 0, hs_run = 0, q;
+    reg        vhs_d = 1, vvs_d = 1;
+    reg        on;
+    always @(posedge dut.pclk) begin
+        for (q = 4; q > 0; q = q - 1) begin hx[q] = hx[q-1]; hy[q] = hy[q-1]; end
+        hx[0] = dut.vid.t_x;
+        hy[0] = dut.vid.t_y;
+        if (vhs_d && !vhs) hs_run = hs_run + 1;
+        if (vvs_d && !vvs) begin
+            if (armed) hs_count = hs_run;
+            hs_run = 0;
+        end
+        vhs_d = vhs; vvs_d = vvs;
+        if (pix_check && !pix_done) begin
+            if (hx[4] == 0 && hy[4] == 0) armed = 1;            // start from a fresh frame
+            if (armed && hx[4] >= 192 && hx[4] < 200 && hy[4] >= 184 && hy[4] < 200) begin
+                on = fontrom[{8'h41, hy[4][3:0] - 4'd8}][7 - (hx[4] - 192)];
+                pix_seen = pix_seen + 1;
+                if ({vr, vg, vb} !== (on ? {6'h3F, 6'h3F, 6'h3F} : {6'h00, 6'h00, 6'h2A})) begin
+                    if (pix_bad < 5) $display("  pixel (%0d,%0d) = %h %h %h", hx[4], hy[4], vr, vg, vb);
+                    pix_bad = pix_bad + 1;
+                end
+            end
+            if (armed && hy[4] == 805 && hx[4] == 1343) pix_done = 1;
+        end
     end
 
     initial begin

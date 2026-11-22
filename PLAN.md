@@ -310,7 +310,13 @@ Each milestone ends on real hardware.
 - SDRAM controller with a memtest. **Done 2026-11-22** (`rtl/sdram.v`): 42.95 MHz, CL2, with a
   180° SDRAM clock on PLL e0. All 32 MB pass the in-FPGA LFSR memtest (7 s). `sim/tb_probe.v`
   runs it against a timing-checking SDRAM model.
-- VRAM and CGA text renderer, so the host can write to the LCD.
+- VRAM and CGA text renderer, so the host can write to the LCD. **Done 2026-11-22, awaiting
+  your eyes on the LCD:**
+  - `rtl/video/`: 80×25, 8×16 CP437 font, 640×400 centred on the 64.43 MHz pixel clock (PLL c1),
+    CGA palette, blink and cursor.
+  - VRAM is 4 KB in an explicit true-dual-port altsyncram. Inferred, Quartus duplicated it.
+  - The power-up screen is a test card. The host writes it with `ocb.py text/cls`, and
+    `ocb.py screen` reads it back.
 - Raw SD sector access over SPI.
 - PS/2 capture, LEDs and DIP switches, the POST latch.
 - *Exit:* the host passes an SDRAM memtest, draws text on the LCD, reads SD sectors and sees keystrokes.

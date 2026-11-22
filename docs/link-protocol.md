@@ -36,6 +36,28 @@ Payload layout:
 
 Status: 0 ok, 1 bad opcode, 2 bad length, 3 bad argument, 4 SDRAM not ready.
 
+## Address spaces
+
+READ and WRITE addresses are `{space (1 byte), offset (3 bytes)}`:
+
+| Space | Contents |
+|---|---|
+| 0x00 | SDRAM, 32 MB (offsets up to 0x1FFFFFF) |
+| 0x01 | Text VRAM, 4 KB: 2048 cells of {character, attribute}, mirrored across the space |
+| 0x02 | Video registers (below) |
+| other | Reads return FF; writes are ignored |
+
+Video registers (space 2, byte offsets). They are the 6845-style state the CGA emulation will
+expose on I/O ports later.
+
+| Offset | Register |
+|---|---|
+| 0–1 | Start cell (11 bits, little-endian): the first cell shown (CRTC R12/R13) |
+| 2–3 | Cursor cell (11 bits; R14/R15). The default is 0x7FF, off-screen |
+| 4 | Cursor first scanline (0–15); bit 5 turns the cursor off |
+| 5 | Cursor last scanline (0–15) |
+| 6 | Bit 0: attribute bit 7 blinks (otherwise it gives a bright background). Bit 1: video on |
+
 ## Channel 0 operations
 
 | Op | Name | Args | Response body |

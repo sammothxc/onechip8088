@@ -1,6 +1,11 @@
-// M1 probe bitstream, step 1: the debug bridge and the SDRAM controller, no CPU yet.
+// M1 probe bitstream (no CPU yet): debug bridge, SDRAM controller, CGA text video.
 //
-//   ESP-01S <-> UART <-> link_rx/link_tx (SLIP + CRC) <-> bridge <-> sdram <-> 32 MB SDRAM
+//   ESP-01S <-> UART <-> link_rx/link_tx (SLIP + CRC) <-> bridge -+-> sdram <-> 32 MB SDRAM
+//                                                                 +-> VRAM, video registers
+//                                              VRAM -> cga_text (64.43 MHz) -> LCD
+//
+// Bridge address spaces (byte 3 of the address): 0 = SDRAM, 1 = VRAM (4 KB, mirrored),
+// 2 = video registers (docs/link-protocol.md). Other spaces read as FF and ignore writes.
 //
 // The host side is host/ocb.py; the protocol is in docs/link-protocol.md. The ESP pins are the
 // ones linktest found on hardware: 236 = FPGA TX, 237 = FPGA RX.
@@ -17,6 +22,12 @@ module probe (
     output wire [7:0]  led,
     output wire        led9,
 
+    output wire [5:0]  vga_r,
+    output wire [5:0]  vga_g,
+    output wire [5:0]  vga_b,
+    output wire        vga_hs,
+    output wire        vga_vs,
+
     output wire        sdram_clk,           // PIN_38 (PLL e0)
     output wire        sdram_cke,
     output wire        sdram_cs_n,
@@ -32,16 +43,20 @@ module probe (
     localparam AW = 9;                      // 512-byte frame buffer, one M4K
 
     // ---------------------------------------------------------------- clock and reset
-    wire clk;
+    wire clk;                               // 42.95 MHz system
+    wire pclk;                              // 64.43 MHz pixel
     wire pll_locked;
 
     sys_pll #(
-        .MULT        (2),                   // 42.95 MHz
+        .MULT        (2),
+        .C1_USED     ("PORT_USED"),
+        .C1_MULT     (3),
         .E0_USED     ("PORT_USED"),
         .E0_PHASE_PS ("11640")              // 180 degrees: SDRAM samples mid-cycle
     ) pll (
         .inclk0 (clk_21m),
         .c0     (clk),
+        .c1     (pclk),
         .e0     (sdram_clk),
         .locked (pll_locked)
     );
@@ -55,6 +70,15 @@ module probe (
             rst_pipe <= {rst_pipe[0], 1'b0};
     end
     wire rst = rst_pipe[1];
+
+    reg [1:0] prst_pipe;
+    always @(posedge pclk or negedge arst_n) begin
+        if (!arst_n)
+            prst_pipe <= 2'b11;
+        else
+            prst_pipe <= {prst_pipe[0], 1'b0};
+    end
+    wire prst = prst_pipe[1];
 
     // ---------------------------------------------------------------- UART
     wire [15:0] div;
@@ -134,9 +158,13 @@ module probe (
 
     // ---------------------------------------------------------------- bridge and SDRAM
     wire        mreq, mwe, mack, mready, trial;
+    wire [7:0]  mspace;
     wire [23:0] maddr;
     wire [15:0] mwdata, mrdata;
     wire [1:0]  mbe;
+    wire        sd_ack;
+    wire [15:0] sd_rdata;
+    wire        sel_sd = (mspace == 8'd0);
 
     bridge #(.AW(AW)) br (
         .clk       (clk),
@@ -156,6 +184,7 @@ module probe (
         .trial     (trial),
         .mreq      (mreq),
         .mwe       (mwe),
+        .mspace    (mspace),
         .maddr     (maddr),
         .mwdata    (mwdata),
         .mbe       (mbe),
@@ -167,13 +196,13 @@ module probe (
     sdram mem (
         .clk         (clk),
         .rst         (rst),
-        .req         (mreq),
+        .req         (mreq && sel_sd),
         .we          (mwe),
         .addr        (maddr),
         .wdata       (mwdata),
         .be          (mbe),
-        .ack         (mack),
-        .rdata       (mrdata),
+        .ack         (sd_ack),
+        .rdata       (sd_rdata),
         .ready       (mready),
         .sdram_cke   (sdram_cke),
         .sdram_cs_n  (sdram_cs_n),
@@ -184,6 +213,100 @@ module probe (
         .sdram_a     (sdram_a),
         .sdram_dqm   ({sdram_udqm, sdram_ldqm}),
         .sdram_dq    (sdram_dq)
+    );
+
+    // ---------------------------------------------------------------- VRAM and video registers
+    // A local responder for the non-SDRAM spaces: one cycle to access, then ack.
+    reg         l_busy, l_ack;
+    reg  [15:0] l_rdata;
+    wire        l_go    = mreq && !sel_sd && !l_busy && !l_ack;
+    wire [15:0] vram_a_q;
+    wire [10:0] vram_b_addr;
+    wire [15:0] vram_b_q;
+
+    vram vr (
+        .clka  (clk),
+        .addra (maddr[10:0]),
+        .dina  (mwdata),
+        .wea   ((l_go && mwe && mspace == 8'd1) ? mbe : 2'b00),
+        .douta (vram_a_q),
+        .clkb  (pclk),
+        .addrb (vram_b_addr),
+        .doutb (vram_b_q)
+    );
+
+    // Video registers (space 2), byte offsets:
+    //   0-1 start cell (11 bits)          2-3 cursor cell (11 bits)
+    //   4   cursor first line (0-15), bit 5 = cursor off    5   cursor last line (0-15)
+    //   6   bit 0 = attribute blink (else bright background), bit 1 = video on
+    reg [10:0] v_start, v_cursor;
+    reg [5:0]  v_cs;
+    reg [3:0]  v_ce;
+    reg [1:0]  v_ctl;
+    reg [15:0] v_rd;
+    always @* begin
+        case (maddr[1:0])
+            2'd0: v_rd = {5'd0, v_start};
+            2'd1: v_rd = {5'd0, v_cursor};
+            2'd2: v_rd = {4'd0, v_ce, 2'b00, v_cs};
+            default: v_rd = {14'd0, v_ctl};
+        endcase
+    end
+
+    always @(posedge clk) begin
+        l_ack <= 1'b0;
+        if (rst) begin
+            l_busy   <= 1'b0;
+            v_start  <= 11'd0;
+            v_cursor <= 11'h7FF;                // off-screen until someone sets it
+            v_cs     <= 6'd14;
+            v_ce     <= 4'd15;
+            v_ctl    <= 2'b11;
+        end else if (l_go) begin
+            l_busy <= 1'b1;
+            if (mwe && mspace == 8'd2) case (maddr[1:0])
+                2'd0: begin
+                    if (mbe[0]) v_start[7:0]   <= mwdata[7:0];
+                    if (mbe[1]) v_start[10:8]  <= mwdata[10:8];
+                end
+                2'd1: begin
+                    if (mbe[0]) v_cursor[7:0]  <= mwdata[7:0];
+                    if (mbe[1]) v_cursor[10:8] <= mwdata[10:8];
+                end
+                2'd2: begin
+                    if (mbe[0]) v_cs <= mwdata[5:0];
+                    if (mbe[1]) v_ce <= mwdata[11:8];
+                end
+                default:
+                    if (mbe[0]) v_ctl <= mwdata[1:0];
+            endcase
+        end else if (l_busy) begin              // VRAM read data is valid now
+            l_busy  <= 1'b0;
+            l_ack   <= 1'b1;
+            l_rdata <= (mspace == 8'd1) ? vram_a_q :
+                       (mspace == 8'd2) ? v_rd : 16'hFFFF;
+        end
+    end
+
+    assign mack   = sd_ack | l_ack;
+    assign mrdata = l_ack ? l_rdata : sd_rdata;
+
+    cga_text vid (
+        .pclk          (pclk),
+        .prst          (prst),
+        .reg_start     (v_start),
+        .reg_cursor    (v_cursor),
+        .reg_cur_start ({v_cs[5], v_cs[3:0]}),
+        .reg_cur_end   (v_ce),
+        .reg_blink     (v_ctl[0]),
+        .reg_enable    (v_ctl[1]),
+        .vram_addr     (vram_b_addr),
+        .vram_data     (vram_b_q),
+        .r             (vga_r),
+        .g             (vga_g),
+        .b             (vga_b),
+        .hsync         (vga_hs),
+        .vsync         (vga_vs)
     );
 
     // ---------------------------------------------------------------- LEDs

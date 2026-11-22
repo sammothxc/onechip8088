@@ -1,5 +1,6 @@
 // Clocks from the 21.47727 MHz crystal.
 //   c0: x MULT (3 = 64.43181 MHz, 2 = 42.95454 MHz), the system clock.
+//   c1: x C1_MULT (the 64.43 MHz pixel clock with C1_MULT = 3). Set C1_USED = "PORT_USED".
 //   e0: x MULT on the PLL's dedicated output pin (PIN_38 = SDRAM CLK), shifted by E0_PHASE_PS.
 //       Set E0_USED = "PORT_USED" to enable it. Same route as the Apple II core's SDRAM clock.
 //
@@ -15,17 +16,21 @@
 // synopsys translate_on
 module sys_pll #(
     parameter MULT        = 3,
+    parameter C1_USED     = "PORT_UNUSED",
+    parameter C1_MULT     = 3,
     parameter E0_USED     = "PORT_UNUSED",
     parameter E0_PHASE_PS = "0"
 ) (
     input  wire inclk0,
     output wire c0,
+    output wire c1,
     output wire e0,
     output wire locked
 );
     wire [5:0] clk_out;
     wire [3:0] extclk_out;
     assign c0 = clk_out[0];
+    assign c1 = clk_out[1];
     assign e0 = extclk_out[0];
 
     altpll altpll_component (
@@ -72,6 +77,10 @@ module sys_pll #(
         altpll_component.clk0_duty_cycle         = 50,
         altpll_component.clk0_multiply_by        = MULT,
         altpll_component.clk0_phase_shift        = "0",
+        altpll_component.clk1_divide_by          = 1,
+        altpll_component.clk1_duty_cycle         = 50,
+        altpll_component.clk1_multiply_by        = C1_MULT,
+        altpll_component.clk1_phase_shift        = "0",
         altpll_component.compensate_clock        = "CLK0",
         altpll_component.extclk0_divide_by       = 1,
         altpll_component.extclk0_duty_cycle      = 50,
@@ -110,7 +119,7 @@ module sys_pll #(
         altpll_component.port_scanread           = "PORT_UNUSED",
         altpll_component.port_scanwrite          = "PORT_UNUSED",
         altpll_component.port_clk0               = "PORT_USED",
-        altpll_component.port_clk1               = "PORT_UNUSED",
+        altpll_component.port_clk1               = C1_USED,
         altpll_component.port_clk3               = "PORT_UNUSED",
         altpll_component.port_clk4               = "PORT_UNUSED",
         altpll_component.port_clk5               = "PORT_UNUSED",

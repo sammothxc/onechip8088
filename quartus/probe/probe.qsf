@@ -1,4 +1,4 @@
-# M1 probe: debug bridge + SDRAM controller (see rtl/probe.v).
+# M1 probe: debug bridge + SDRAM controller + CGA text video (see rtl/probe.v).
 # Quartus II 11.0 (Build 157 Web Edition)
 
 set_global_assignment -name FAMILY Cyclone
@@ -26,6 +26,9 @@ set_global_assignment -name VERILOG_FILE ../../rtl/link_rx.v
 set_global_assignment -name VERILOG_FILE ../../rtl/link_tx.v
 set_global_assignment -name VERILOG_FILE ../../rtl/bridge.v
 set_global_assignment -name VERILOG_FILE ../../rtl/sdram.v
+set_global_assignment -name VERILOG_FILE ../../rtl/video/timing.v
+set_global_assignment -name VERILOG_FILE ../../rtl/video/vram.v
+set_global_assignment -name VERILOG_FILE ../../rtl/video/cga_text.v
 set_global_assignment -name VERILOG_FILE ../../rtl/probe.v
 set_global_assignment -name SDC_FILE probe.sdc
 
@@ -82,6 +85,28 @@ set_location_assignment PIN_216 -to sdram_dq[12]
 set_location_assignment PIN_215 -to sdram_dq[13]
 set_location_assignment PIN_214 -to sdram_dq[14]
 set_location_assignment PIN_213 -to sdram_dq[15]
+
+# VGA to the LCD scaler (6-6-6), as in onechipbook-dev/03-keyboard
+set_location_assignment PIN_75 -to vga_hs
+set_location_assignment PIN_74 -to vga_vs
+set_location_assignment PIN_95 -to vga_r[0]
+set_location_assignment PIN_98 -to vga_r[1]
+set_location_assignment PIN_99 -to vga_r[2]
+set_location_assignment PIN_100 -to vga_r[3]
+set_location_assignment PIN_101 -to vga_r[4]
+set_location_assignment PIN_104 -to vga_r[5]
+set_location_assignment PIN_85 -to vga_g[0]
+set_location_assignment PIN_86 -to vga_g[1]
+set_location_assignment PIN_87 -to vga_g[2]
+set_location_assignment PIN_88 -to vga_g[3]
+set_location_assignment PIN_93 -to vga_g[4]
+set_location_assignment PIN_94 -to vga_g[5]
+set_location_assignment PIN_77 -to vga_b[0]
+set_location_assignment PIN_78 -to vga_b[1]
+set_location_assignment PIN_79 -to vga_b[2]
+set_location_assignment PIN_82 -to vga_b[3]
+set_location_assignment PIN_83 -to vga_b[4]
+set_location_assignment PIN_84 -to vga_b[5]
 
 # SDRAM I/O: registers in the I/O cells for tight, repeatable timing; drive and pull-ups as in
 # the Apple II core.

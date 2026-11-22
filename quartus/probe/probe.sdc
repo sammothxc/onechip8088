@@ -14,3 +14,9 @@ set_input_delay  -clock sdram_clk_pin -min  2.5 [get_ports {sdram_dq[*]}]
 
 set_false_path -from [get_ports {fnr_n esp_rxd}] -to *
 set_false_path -from * -to [get_ports {esp_txd led[*] led9 sdram_cke}]
+
+# System (clk[0], 42.95 MHz) <-> pixel (clk[1], 64.43 MHz): only quasi-static video registers
+# cross, through 2-flop synchronizers in cga_text; VRAM is a dual-clock RAM.
+set_false_path -from [get_clocks {pll|altpll_component|pll|clk[0]}] -to [get_clocks {pll|altpll_component|pll|clk[1]}]
+set_false_path -from [get_clocks {pll|altpll_component|pll|clk[1]}] -to [get_clocks {pll|altpll_component|pll|clk[0]}]
+set_false_path -from * -to [get_ports {vga_r[*] vga_g[*] vga_b[*] vga_hs vga_vs}]
