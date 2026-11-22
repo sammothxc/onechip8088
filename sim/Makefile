@@ -4,8 +4,8 @@ VVP      ?= vvp
 RTL      := ../rtl
 ARGS     ?=
 
-.PHONY: all linktest probe clean
-all: linktest probe
+.PHONY: all linktest probe cpu_smoke sst xt clean
+all: linktest probe cpu_smoke
 
 build:
 	mkdir -p build
@@ -32,6 +32,37 @@ build/probe.vvp: $(PROBE_SRC) | build
 
 probe: build/probe.vvp
 	$(VVP) -n $< $(ARGS)
+
+CPU_SRC  := $(RTL)/cpu/cpu86.v $(RTL)/cpu/biu_sync.v $(RTL)/mcl86/eu.v $(RTL)/mcl86/eu_rom.v
+CPU_DEFS := -DMCL86_UCODE_HEX='"../rtl/mcl86/ucode_v4.hex"'
+
+build/cpu_smoke.vvp: cpu/tb_cpu_smoke.v $(CPU_SRC) cpu/smoke.hex | build
+	$(IVERILOG) -g2005 -Wall -Wno-timescale -Wno-implicit $(CPU_DEFS) -s tb_cpu_smoke -o $@ cpu/tb_cpu_smoke.v $(CPU_SRC)
+
+cpu_smoke: build/cpu_smoke.vvp
+	$(VVP) -n $< $(ARGS)
+
+# SingleStepTests 8088: SST_ARGS are passed to tools/sst.py (e.g. -n 25 --only 00,8B)
+SST_ARGS ?= -n 25
+build/sst.vvp: cpu/tb_sst.v $(CPU_SRC) | build
+	$(IVERILOG) -g2005 -Wall -Wno-timescale -Wno-implicit $(CPU_DEFS) -s tb_sst -o $@ cpu/tb_sst.v $(CPU_SRC)
+
+sst: build/sst.vvp
+	cd .. && python3 tools/sst.py gen $(SST_ARGS) -o sim/build/sst.vec
+	$(VVP) -n $< $(ARGS)
+
+# Whole PC/XT (CPU + chipset) running the BIOS from fw/build/bios.bin (fw/build_bios.sh)
+XT_SRC := sys/tb_xt.v $(RTL)/chipset/xt_core.v $(RTL)/chipset/pic8259.v $(RTL)/chipset/pit8253.v \
+          $(RTL)/chipset/ppi_xt.v $(RTL)/chipset/uart8250.v $(CPU_SRC)
+XT_ARGS ?=
+build/bios.hex: ../fw/build/bios.bin | build
+	python3 -c "import sys; d=open(sys.argv[1],'rb').read(); open(sys.argv[2],'w').write('\\n'.join('%02x'%b for b in d)+'\\n')" $< $@
+
+build/xt.vvp: $(XT_SRC) | build
+	$(IVERILOG) -g2005 -Wall -Wno-timescale -Wno-implicit $(CPU_DEFS) -s tb_xt -o $@ $(XT_SRC)
+
+xt: build/xt.vvp build/bios.hex
+	$(VVP) -n $< $(XT_ARGS)
 
 clean:
 	rm -rf build

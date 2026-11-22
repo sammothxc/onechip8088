@@ -37,3 +37,6 @@ sim/build/
 # Fit-test projects are for their reports, not for flashing
 quartus/mcl86_fit/*.sof
 quartus/mcl86_fit/*.pof
+
+# Firmware build output (the BIOS is GPL-3 and fetched, not vendored)
+fw/build/
