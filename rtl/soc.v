@@ -287,10 +287,7 @@ module soc #(
 
     reg [7:0] dip_s0, dip_s;
     always @(posedge clk) begin dip_s0 <= dip; dip_s <= dip_s0; end
-    // PC speaker volume from the DIP switches (as shipped they read 1; flipped = 0):
-    //   SW1 flipped: mute   SW2 flipped: full volume (+-4 around mid-scale)   default: +-2
-    wire [5:0] spk_amp = !dip_s[0] ? 6'd0 : !dip_s[1] ? 6'd4 : 6'd2;
-    assign dac_l = spk ? 6'h20 + spk_amp : 6'h20 - spk_amp;
+    assign dac_l = spk ? 6'h24 : 6'h1C;        // PC speaker (the laptop's knob sets the volume)
     assign dac_r = dac_l;
 
     // ---------------------------------------------------------------- memory arbiter
