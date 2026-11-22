@@ -305,8 +305,11 @@ Each milestone ends on real hardware.
   anything.
 
 **M1: Probe bitstream (no CPU).**
-- Debug bridge and framer.
-- SDRAM controller with a memtest.
+- Debug bridge and framer. **Done 2026-11-22** (`rtl/bridge.v`, `docs/link-protocol.md`,
+  `host/ocb.py`).
+- SDRAM controller with a memtest. **Done 2026-11-22** (`rtl/sdram.v`): 42.95 MHz, CL2, with a
+  180° SDRAM clock on PLL e0. All 32 MB pass the in-FPGA LFSR memtest (7 s). `sim/tb_probe.v`
+  runs it against a timing-checking SDRAM model.
 - VRAM and CGA text renderer, so the host can write to the LCD.
 - Raw SD sector access over SPI.
 - PS/2 capture, LEDs and DIP switches, the POST latch.

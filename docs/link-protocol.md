@@ -1,0 +1,69 @@
+# Link protocol (v1)
+
+How the host talks to the FPGA over the ESP-01S TCP bridge (port 2323): raw UART bytes, 8N1,
+starting at 115200 after every FPGA reset. `rtl/link_rx.v`, `rtl/link_tx.v` and `rtl/bridge.v`
+implement the FPGA side. `host/ocb.py` implements the host side.
+
+## Framing
+
+Each frame is SLIP-encoded (RFC 1055):
+
+```
+END  payload…  crc_hi crc_lo  END        END = C0; inside a frame C0 -> DB DC, DB -> DB DD
+```
+
+- **CRC:** CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflection, no final XOR) over the
+  payload, sent big-endian. Over payload plus CRC, it comes out as 0.
+- **Bad frames:** a bad CRC, a frame under 5 bytes, or one over 512 bytes is dropped silently.
+  The host retries on timeout.
+- **Leading END:** frames start with END as well as ending with it. That flushes any line noise:
+  ESP boot text at 74880 baud, the ESP banner, or glitches from a baud change.
+
+Payload layout:
+
+| | Byte 0 | Byte 1 | Byte 2 | Byte 3 | Then |
+|---|---|---|---|---|---|
+| **Request** | channel | op | tag | args… | |
+| **Response** | channel | op \| 0x80 | tag | status | body… |
+
+- **Channels:** 0 is the debug bridge. 1 (COM1), 2 (disk) and 3 (events) are reserved; nothing
+  answers on them yet.
+- **Tag:** the host picks it; the response echoes it.
+- **Requests:** one at a time. The FPGA buffers a single request, so the host waits for each
+  response before sending the next.
+- **Byte order:** multi-byte fields are big-endian. Memory contents are plain bytes at byte
+  addresses, so 16-bit words in SDRAM are little-endian, as on x86.
+
+Status: 0 ok, 1 bad opcode, 2 bad length, 3 bad argument, 4 SDRAM not ready.
+
+## Channel 0 operations
+
+| Op | Name | Args | Response body |
+|---|---|---|---|
+| 00 | PING | — | `"OC86"`, proto (1), design (1 = probe), clk_hz (4), div (2), flags (1) |
+| 01 | READ | addr (4), len (2) | `len` bytes from SDRAM byte address `addr` |
+| 02 | WRITE | addr (4), data (1–503) | — |
+| 03 | MEMTEST | start (4), count (4), seed (2) | errors (4), first bad word (4), expected (2), got (2) |
+| 04 | BAUD | div (2), ≥ 16 | — (sent at the old rate) |
+
+Notes:
+- **PING flags:** bit 0 is SDRAM ready, bit 1 is baud trial in progress. `div` is the current bit
+  period in FPGA clocks, so baud = clk_hz / div.
+- **MEMTEST:** start and count are in 16-bit words. The FPGA writes a 16-bit LFSR sequence over
+  the range (x^16 + x^14 + x^13 + x^11 + 1, Galois; seed 0 means 0xACE1), then reads it back and
+  compares. The pattern repeats every 65535 words. That's odd, so address-line faults show up as
+  errors. All 32 MB takes about 7 s.
+- **BAUD:** after the response has gone out, the FPGA switches rate and starts a trial. The trial
+  commits with the next good frame at the new rate. If none arrives within 2^27 clocks (3.1 s),
+  the FPGA reverts to the last committed rate. A bad rate can't lose the link. The ESP's rate is
+  changed separately, over its HTTP `/baud` endpoint, between the response and that first frame.
+
+## Measured (2026-11-22, Wi-Fi to ESP-01S)
+
+| Link | READ | WRITE |
+|---|---|---|
+| 115,160 baud (div 373) | 9.2 KiB/s | 4.2 KiB/s |
+| 2,045,454 baud (div 21) | 117 KiB/s | 39 KiB/s |
+
+WRITE is limited by one request in flight per Wi-Fi round trip. Pipelining (double-buffering in
+the FPGA plus several requests in flight) is the obvious later fix.

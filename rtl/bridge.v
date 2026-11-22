@@ -1,0 +1,459 @@
+// Debug bridge, channel 0: runs host commands from link_rx frames and answers through link_tx.
+// Wire format and opcodes: docs/link-protocol.md.
+//
+// One request at a time. The frame buffer belongs to this block from frame_ok until it goes idle
+// again (busy low), and link_rx drops anything that arrives meanwhile. The host waits for each
+// response.
+//
+// Baud changes use the linktest scheme: BAUD answers at the old rate, switches once that answer
+// is out, then expects any good frame at the new rate within 2^TRIAL_LOG2 clocks (3.1 s).
+// Otherwise it reverts to the last rate that worked.
+module bridge #(
+    parameter        AW         = 9,
+    parameter [31:0] CLK_HZ     = 32'd42954540,
+    parameter [15:0] DIV_BOOT   = 16'd373,         // 42.95 MHz / 373 = 115,159 baud
+    parameter        TRIAL_LOG2 = 27,
+    parameter [7:0]  DESIGN_ID  = 8'd1             // 1 = M1 probe
+) (
+    input  wire          clk,
+    input  wire          rst,
+
+    input  wire          frame_ok,
+    input  wire [AW:0]   frame_len,
+    output wire          busy,
+    output reg  [AW-1:0] buf_raddr,
+    input  wire [7:0]    buf_rdata,
+
+    output reg           tx_valid,
+    output reg  [7:0]    tx_data,
+    output reg           tx_last,
+    input  wire          tx_ready,
+    input  wire          tx_idle,
+    input  wire          uart_busy,
+
+    output reg  [15:0]   div,
+    output reg           trial,
+
+    output reg           mreq,
+    output reg           mwe,
+    output reg  [23:0]   maddr,
+    output reg  [15:0]   mwdata,
+    output reg  [1:0]    mbe,
+    input  wire          mack,
+    input  wire [15:0]   mrdata,
+    input  wire          mready
+);
+    localparam [7:0] OP_PING    = 8'h00;
+    localparam [7:0] OP_READ    = 8'h01;
+    localparam [7:0] OP_WRITE   = 8'h02;
+    localparam [7:0] OP_MEMTEST = 8'h03;
+    localparam [7:0] OP_BAUD    = 8'h04;
+
+    localparam [7:0] ST_OK       = 8'd0;
+    localparam [7:0] ST_BADOP    = 8'd1;
+    localparam [7:0] ST_BADLEN   = 8'd2;
+    localparam [7:0] ST_BADARG   = 8'd3;
+    localparam [7:0] ST_NOTREADY = 8'd4;
+
+    localparam [7:0] PROTO_VER = 8'd1;
+    localparam HDR_BYTES = 13;              // chan, op, tag + up to 10 argument bytes
+
+    localparam B_IDLE    = 5'd0;
+    localparam B_LOAD    = 5'd1;
+    localparam B_DECODE  = 5'd2;
+    localparam B_HDR     = 5'd3;
+    localparam B_PING    = 5'd4;
+    localparam B_RD_REQ  = 5'd5;
+    localparam B_RD_WAIT = 5'd6;
+    localparam B_RD_SEND = 5'd7;
+    localparam B_WR_NEXT = 5'd8;
+    localparam B_WR_F1   = 5'd9;
+    localparam B_WR_F2   = 5'd10;
+    localparam B_WR_WAIT = 5'd11;
+    localparam B_MT_FILL = 5'd12;
+    localparam B_MT_FW   = 5'd13;
+    localparam B_MT_VER  = 5'd14;
+    localparam B_MT_VW   = 5'd15;
+    localparam B_MT_BODY = 5'd16;
+    localparam B_BAUD    = 5'd17;
+
+    reg [4:0] state;
+    assign busy = (state != B_IDLE);
+
+    // ---------------------------------------------------------------- request header
+    reg [8*HDR_BYTES-1:0] hdr;
+    reg [3:0]  ld_i, ld_n;
+    reg        ld_v1, ld_v2;
+    reg [AW:0] plen;                        // frame length without the CRC
+
+    wire [7:0]  h_op  = hdr[8*(HDR_BYTES-1)-1 -: 8];
+    wire [7:0]  h_tag = hdr[8*(HDR_BYTES-2)-1 -: 8];
+    wire [7:0]  h_chan = hdr[8*HDR_BYTES-1 -: 8];
+    // Request byte i is hdr[8*(HDR_BYTES-i)-1 -: 8]; arguments start at byte 3.
+    wire [31:0] arg32a = hdr[8*(HDR_BYTES-3)-1 -: 32];     // bytes 3..6
+    wire [31:0] arg32b = hdr[8*(HDR_BYTES-7)-1 -: 32];     // bytes 7..10
+    wire [15:0] arg16a = hdr[8*(HDR_BYTES-3)-1 -: 16];     // bytes 3..4
+    wire [15:0] arg16b = hdr[8*(HDR_BYTES-7)-1 -: 16];     // bytes 7..8
+    wire [15:0] arg16c = hdr[8*(HDR_BYTES-11)-1 -: 16];    // bytes 11..12
+
+    // ---------------------------------------------------------------- response state
+    reg [7:0]  r_op, r_tag, r_status;
+    reg [1:0]  hdr_i;
+    reg        hdr_last;                    // response has no body
+    reg [4:0]  after_hdr;
+    reg [3:0]  body_i;
+
+    // READ / WRITE
+    reg [24:0] m_addr;                      // byte address
+    reg [15:0] rd_left;
+    reg [15:0] rword;
+    reg [AW:0] wr_k;
+
+    // MEMTEST
+    reg [23:0] mt_start, mt_addr;
+    reg [31:0] mt_count, mt_left;
+    reg [15:0] mt_seed, lfsr;
+    reg [31:0] mt_errors;
+    reg [23:0] mt_first;
+    reg [15:0] mt_exp, mt_got;
+    wire [15:0] lfsr_next = {1'b0, lfsr[15:1]} ^ (lfsr[0] ? 16'hB400 : 16'h0000);
+
+    // BAUD
+    reg [15:0] div_ok, div_new;
+    reg [TRIAL_LOG2:0] trial_cnt;
+
+    // ---------------------------------------------------------------- TX byte mux
+    // These take every value they use as an argument: neither Quartus nor always @* tracks
+    // module signals read inside a function body.
+    function [7:0] ping_byte;
+        input [3:0]  i;
+        input [15:0] d;
+        input        tr, rdy;
+        case (i)
+            4'd0:  ping_byte = "O";
+            4'd1:  ping_byte = "C";
+            4'd2:  ping_byte = "8";
+            4'd3:  ping_byte = "6";
+            4'd4:  ping_byte = PROTO_VER;
+            4'd5:  ping_byte = DESIGN_ID;
+            4'd6:  ping_byte = CLK_HZ[31:24];
+            4'd7:  ping_byte = CLK_HZ[23:16];
+            4'd8:  ping_byte = CLK_HZ[15:8];
+            4'd9:  ping_byte = CLK_HZ[7:0];
+            4'd10: ping_byte = d[15:8];
+            4'd11: ping_byte = d[7:0];
+            default: ping_byte = {6'd0, tr, rdy};
+        endcase
+    endfunction
+
+    function [7:0] mt_byte;
+        input [3:0]  i;
+        input [31:0] errs;
+        input [23:0] first;
+        input [15:0] e, g;
+        case (i)
+            4'd0:  mt_byte = errs[31:24];
+            4'd1:  mt_byte = errs[23:16];
+            4'd2:  mt_byte = errs[15:8];
+            4'd3:  mt_byte = errs[7:0];
+            4'd4:  mt_byte = 8'd0;
+            4'd5:  mt_byte = first[23:16];
+            4'd6:  mt_byte = first[15:8];
+            4'd7:  mt_byte = first[7:0];
+            4'd8:  mt_byte = e[15:8];
+            4'd9:  mt_byte = e[7:0];
+            4'd10: mt_byte = g[15:8];
+            default: mt_byte = g[7:0];
+        endcase
+    endfunction
+
+    always @* begin
+        tx_valid = 1'b0;
+        tx_data  = 8'h00;
+        tx_last  = 1'b0;
+        case (state)
+            B_HDR: begin
+                tx_valid = 1'b1;
+                tx_data  = (hdr_i == 2'd0) ? 8'h00 :
+                           (hdr_i == 2'd1) ? (r_op | 8'h80) :
+                           (hdr_i == 2'd2) ? r_tag : r_status;
+                tx_last  = (hdr_i == 2'd3) && hdr_last;
+            end
+            B_PING: begin
+                tx_valid = 1'b1;
+                tx_data  = ping_byte(body_i, div, trial, mready);
+                tx_last  = (body_i == 4'd12);
+            end
+            B_RD_SEND: begin
+                tx_valid = 1'b1;
+                tx_data  = m_addr[0] ? rword[15:8] : rword[7:0];    // little-endian, like x86
+                tx_last  = (rd_left == 16'd1);
+            end
+            B_MT_BODY: begin
+                tx_valid = 1'b1;
+                tx_data  = mt_byte(body_i, mt_errors, mt_first, mt_exp, mt_got);
+                tx_last  = (body_i == 4'd11);
+            end
+            default: ;
+        endcase
+    end
+
+    wire fire = tx_valid && tx_ready;
+
+    // ---------------------------------------------------------------- main FSM
+    task respond;                           // send the 4-byte header, then go to `nxt`
+        input [7:0] status;
+        input       last;
+        input [4:0] nxt;
+        begin
+            r_status  <= status;
+            hdr_last  <= last;
+            after_hdr <= nxt;
+            hdr_i     <= 2'd0;
+            state     <= B_HDR;
+        end
+    endtask
+
+    always @(posedge clk) begin
+        if (rst) begin
+            state     <= B_IDLE;
+            buf_raddr <= {AW{1'b0}};
+            div       <= DIV_BOOT;
+            div_ok    <= DIV_BOOT;
+            div_new   <= DIV_BOOT;
+            trial     <= 1'b0;
+            trial_cnt <= {(TRIAL_LOG2+1){1'b0}};
+            mreq      <= 1'b0;
+            mwe       <= 1'b0;
+            maddr     <= 24'd0;
+            mwdata    <= 16'd0;
+            mbe       <= 2'b11;
+        end else begin
+            // Baud trial: a good frame at the new rate commits it; silence reverts it.
+            if (trial) begin
+                if (frame_ok) begin
+                    div_ok <= div;
+                    trial  <= 1'b0;
+                end else if (!trial_cnt[TRIAL_LOG2])
+                    trial_cnt <= trial_cnt + 1'b1;
+                else if (state == B_IDLE && tx_idle && !uart_busy) begin
+                    div   <= div_ok;
+                    trial <= 1'b0;
+                end
+            end
+
+            case (state)
+                B_IDLE:
+                    if (frame_ok) begin
+                        plen  <= frame_len - 2'd2;
+                        ld_i  <= 4'd0;
+                        ld_n  <= 4'd0;
+                        ld_v1 <= 1'b0;
+                        ld_v2 <= 1'b0;
+                        state <= B_LOAD;
+                    end
+
+                // Read the first HDR_BYTES bytes of the buffer into hdr (2-cycle RAM latency).
+                B_LOAD: begin
+                    if (ld_i != HDR_BYTES) begin
+                        buf_raddr <= ld_i;
+                        ld_i      <= ld_i + 4'd1;
+                        ld_v1     <= 1'b1;
+                    end else
+                        ld_v1 <= 1'b0;
+                    ld_v2 <= ld_v1;
+                    if (ld_v2) begin
+                        hdr  <= {hdr[8*HDR_BYTES-9:0], buf_rdata};
+                        ld_n <= ld_n + 4'd1;
+                        if (ld_n == HDR_BYTES - 1)
+                            state <= B_DECODE;
+                    end
+                end
+
+                B_DECODE: begin
+                    r_op  <= h_op;
+                    r_tag <= h_tag;
+                    if (h_chan != 8'd0)
+                        state <= B_IDLE;            // other channels: nothing listens yet
+                    else case (h_op)
+                        OP_PING:
+                            if (plen != 3) respond(ST_BADLEN, 1'b1, B_IDLE);
+                            else begin
+                                body_i <= 4'd0;
+                                respond(ST_OK, 1'b0, B_PING);
+                            end
+                        OP_READ:
+                            if (plen != 9) respond(ST_BADLEN, 1'b1, B_IDLE);
+                            else if (!mready) respond(ST_NOTREADY, 1'b1, B_IDLE);
+                            else begin
+                                m_addr  <= arg32a[24:0];
+                                rd_left <= arg16b;
+                                respond(ST_OK, arg16b == 16'd0, (arg16b == 16'd0) ? B_IDLE : B_RD_REQ);
+                            end
+                        OP_WRITE:
+                            if (plen < 7) respond(ST_BADLEN, 1'b1, B_IDLE);
+                            else if (!mready) respond(ST_NOTREADY, 1'b1, B_IDLE);
+                            else begin
+                                m_addr <= arg32a[24:0];
+                                wr_k   <= 7;
+                                state  <= B_WR_NEXT;
+                            end
+                        OP_MEMTEST:
+                            if (plen != 13) respond(ST_BADLEN, 1'b1, B_IDLE);
+                            else if (!mready) respond(ST_NOTREADY, 1'b1, B_IDLE);
+                            else begin
+                                mt_start  <= arg32a[23:0];
+                                mt_addr   <= arg32a[23:0];
+                                mt_count  <= arg32b;
+                                mt_left   <= arg32b;
+                                mt_seed   <= (arg16c == 16'd0) ? 16'hACE1 : arg16c;
+                                lfsr      <= (arg16c == 16'd0) ? 16'hACE1 : arg16c;
+                                mt_errors <= 32'd0;
+                                mt_first  <= 24'd0;
+                                mt_exp    <= 16'd0;
+                                mt_got    <= 16'd0;
+                                state     <= B_MT_FILL;
+                            end
+                        OP_BAUD:
+                            if (plen != 5) respond(ST_BADLEN, 1'b1, B_IDLE);
+                            else if (arg16a < 16'd16) respond(ST_BADARG, 1'b1, B_IDLE);
+                            else begin
+                                div_new <= arg16a;
+                                respond(ST_OK, 1'b1, B_BAUD);
+                            end
+                        default:
+                            respond(ST_BADOP, 1'b1, B_IDLE);
+                    endcase
+                end
+
+                B_HDR:
+                    if (fire) begin
+                        hdr_i <= hdr_i + 2'd1;
+                        if (hdr_i == 2'd3)
+                            state <= after_hdr;
+                    end
+
+                B_PING:
+                    if (fire) begin
+                        body_i <= body_i + 4'd1;
+                        if (body_i == 4'd12)
+                            state <= B_IDLE;
+                    end
+
+                // ---- READ: one SDRAM word per byte (the link is the bottleneck anyway)
+                B_RD_REQ: begin
+                    mreq  <= 1'b1;
+                    mwe   <= 1'b0;
+                    maddr <= m_addr[24:1];
+                    state <= B_RD_WAIT;
+                end
+                B_RD_WAIT:
+                    if (mack) begin
+                        mreq  <= 1'b0;
+                        rword <= mrdata;
+                        state <= B_RD_SEND;
+                    end
+                B_RD_SEND:
+                    if (fire) begin
+                        m_addr  <= m_addr + 25'd1;
+                        rd_left <= rd_left - 16'd1;
+                        state   <= (rd_left == 16'd1) ? B_IDLE : B_RD_REQ;
+                    end
+
+                // ---- WRITE: buffer bytes 7..plen-1, one masked SDRAM write each
+                B_WR_NEXT:
+                    if (wr_k == plen)
+                        respond(ST_OK, 1'b1, B_IDLE);
+                    else begin
+                        buf_raddr <= wr_k[AW-1:0];
+                        state     <= B_WR_F1;
+                    end
+                B_WR_F1:
+                    state <= B_WR_F2;
+                B_WR_F2: begin
+                    mreq   <= 1'b1;
+                    mwe    <= 1'b1;
+                    maddr  <= m_addr[24:1];
+                    mwdata <= {buf_rdata, buf_rdata};
+                    mbe    <= m_addr[0] ? 2'b10 : 2'b01;
+                    state  <= B_WR_WAIT;
+                end
+                B_WR_WAIT:
+                    if (mack) begin
+                        mreq   <= 1'b0;
+                        m_addr <= m_addr + 25'd1;
+                        wr_k   <= wr_k + 1'b1;
+                        state  <= B_WR_NEXT;
+                    end
+
+                // ---- MEMTEST: fill [start, start+count) with an LFSR sequence, then verify
+                B_MT_FILL:
+                    if (mt_left == 32'd0) begin
+                        mt_addr <= mt_start;
+                        mt_left <= mt_count;
+                        lfsr    <= mt_seed;
+                        state   <= B_MT_VER;
+                    end else begin
+                        mreq   <= 1'b1;
+                        mwe    <= 1'b1;
+                        maddr  <= mt_addr;
+                        mwdata <= lfsr;
+                        mbe    <= 2'b11;
+                        state  <= B_MT_FW;
+                    end
+                B_MT_FW:
+                    if (mack) begin
+                        mreq    <= 1'b0;
+                        lfsr    <= lfsr_next;
+                        mt_addr <= mt_addr + 24'd1;
+                        mt_left <= mt_left - 32'd1;
+                        state   <= B_MT_FILL;
+                    end
+                B_MT_VER:
+                    if (mt_left == 32'd0) begin
+                        body_i <= 4'd0;
+                        respond(ST_OK, 1'b0, B_MT_BODY);
+                    end else begin
+                        mreq  <= 1'b1;
+                        mwe   <= 1'b0;
+                        maddr <= mt_addr;
+                        state <= B_MT_VW;
+                    end
+                B_MT_VW:
+                    if (mack) begin
+                        mreq <= 1'b0;
+                        if (mrdata != lfsr) begin
+                            mt_errors <= mt_errors + 32'd1;
+                            if (mt_errors == 32'd0) begin
+                                mt_first <= mt_addr;
+                                mt_exp   <= lfsr;
+                                mt_got   <= mrdata;
+                            end
+                        end
+                        lfsr    <= lfsr_next;
+                        mt_addr <= mt_addr + 24'd1;
+                        mt_left <= mt_left - 32'd1;
+                        state   <= B_MT_VER;
+                    end
+                B_MT_BODY:
+                    if (fire) begin
+                        body_i <= body_i + 4'd1;
+                        if (body_i == 4'd11)
+                            state <= B_IDLE;
+                    end
+
+                // ---- BAUD: switch once the answer has left the UART
+                B_BAUD:
+                    if (tx_idle && !uart_busy) begin
+                        div       <= div_new;
+                        trial     <= 1'b1;
+                        trial_cnt <= {(TRIAL_LOG2+1){1'b0}};
+                        state     <= B_IDLE;
+                    end
+
+                default:
+                    state <= B_IDLE;
+            endcase
+        end
+    end
+endmodule

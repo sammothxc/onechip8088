@@ -1,4 +1,7 @@
-// System clock from the 21.47727 MHz crystal: x MULT (3 = 64.43181 MHz, 2 = 42.95454 MHz).
+// Clocks from the 21.47727 MHz crystal.
+//   c0: x MULT (3 = 64.43181 MHz, 2 = 42.95454 MHz), the system clock.
+//   e0: x MULT on the PLL's dedicated output pin (PIN_38 = SDRAM CLK), shifted by E0_PHASE_PS.
+//       Set E0_USED = "PORT_USED" to enable it. Same route as the Apple II core's SDRAM clock.
 //
 // Hand-copied from the Quartus 11.0 MegaWizard output that already works on this board
 // (onechipbook-dev/03-keyboard/vga65mhz_pll.v). The fitter's PLL summary for that build reports
@@ -11,14 +14,19 @@
 `timescale 1 ps / 1 ps
 // synopsys translate_on
 module sys_pll #(
-    parameter MULT = 3
+    parameter MULT        = 3,
+    parameter E0_USED     = "PORT_UNUSED",
+    parameter E0_PHASE_PS = "0"
 ) (
     input  wire inclk0,
     output wire c0,
+    output wire e0,
     output wire locked
 );
     wire [5:0] clk_out;
+    wire [3:0] extclk_out;
     assign c0 = clk_out[0];
+    assign e0 = extclk_out[0];
 
     altpll altpll_component (
         .inclk              ({1'b0, inclk0}),
@@ -33,7 +41,7 @@ module sys_pll #(
         .configupdate       (1'b0),
         .enable0            (),
         .enable1            (),
-        .extclk             (),
+        .extclk             (extclk_out),
         .extclkena          ({4{1'b1}}),
         .fbin               (1'b1),
         .fbmimicbidir       (),
@@ -65,6 +73,10 @@ module sys_pll #(
         altpll_component.clk0_multiply_by        = MULT,
         altpll_component.clk0_phase_shift        = "0",
         altpll_component.compensate_clock        = "CLK0",
+        altpll_component.extclk0_divide_by       = 1,
+        altpll_component.extclk0_duty_cycle      = 50,
+        altpll_component.extclk0_multiply_by     = MULT,
+        altpll_component.extclk0_phase_shift     = E0_PHASE_PS,
         altpll_component.inclk0_input_frequency  = 46561,
         altpll_component.intended_device_family  = "Cyclone",
         altpll_component.invalid_lock_multiplier = 5,
@@ -107,7 +119,7 @@ module sys_pll #(
         altpll_component.port_clkena3            = "PORT_UNUSED",
         altpll_component.port_clkena4            = "PORT_UNUSED",
         altpll_component.port_clkena5            = "PORT_UNUSED",
-        altpll_component.port_extclk0            = "PORT_UNUSED",
+        altpll_component.port_extclk0            = E0_USED,
         altpll_component.port_extclk1            = "PORT_UNUSED",
         altpll_component.port_extclk2            = "PORT_UNUSED",
         altpll_component.port_extclk3            = "PORT_UNUSED",

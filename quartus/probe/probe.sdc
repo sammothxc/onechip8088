@@ -1,0 +1,16 @@
+create_clock -name clk_21m -period 46.561 [get_ports {clk_21m}]
+derive_pll_clocks
+derive_clock_uncertainty
+
+# The SDRAM's clock as it leaves PIN_38 (PLL e0, 180 degrees behind the system clock).
+create_generated_clock -name sdram_clk_pin -source [get_pins {pll|altpll_component|pll|extclk[0]}] [get_ports {sdram_clk}]
+
+# K4S561632E-class, CL2: tSS 1.5 ns, tSH 0.8 ns, tAC 6 ns, tOH 2.5 ns; ~0.5 ns of trace.
+set sdram_out [get_ports {sdram_a[*] sdram_ba[*] sdram_cs_n sdram_ras_n sdram_cas_n sdram_we_n sdram_ldqm sdram_udqm sdram_dq[*]}]
+set_output_delay -clock sdram_clk_pin -max  2.0 $sdram_out
+set_output_delay -clock sdram_clk_pin -min -0.8 $sdram_out
+set_input_delay  -clock sdram_clk_pin -max  6.5 [get_ports {sdram_dq[*]}]
+set_input_delay  -clock sdram_clk_pin -min  2.5 [get_ports {sdram_dq[*]}]
+
+set_false_path -from [get_ports {fnr_n esp_rxd}] -to *
+set_false_path -from * -to [get_ports {esp_txd led[*] led9 sdram_cke}]

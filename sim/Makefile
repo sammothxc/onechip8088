@@ -1,11 +1,11 @@
-# Icarus Verilog unit tests. `make linktest` (add ARGS=+vcd for a waveform in build/).
+# Icarus Verilog testbenches: `make linktest`, `make probe` (ARGS=+vcd for a waveform in build/).
 IVERILOG ?= iverilog
 VVP      ?= vvp
 RTL      := ../rtl
 ARGS     ?=
 
-.PHONY: all linktest clean
-all: linktest
+.PHONY: all linktest probe clean
+all: linktest probe
 
 build:
 	mkdir -p build
@@ -17,6 +17,16 @@ build/linktest.vvp: $(LINKTEST_SRC) | build
 	$(IVERILOG) -g2005 -Wall -Wno-timescale -s tb_linktest -o $@ $(LINKTEST_SRC)
 
 linktest: build/linktest.vvp
+	$(VVP) -n $< $(ARGS)
+
+PROBE_SRC := tb_probe.v sys_pll_sim.v sdram_model.v $(RTL)/probe.v $(RTL)/uart_rx.v \
+             $(RTL)/uart_tx.v $(RTL)/crc16.v $(RTL)/link_rx.v $(RTL)/link_tx.v \
+             $(RTL)/bridge.v $(RTL)/sdram.v
+
+build/probe.vvp: $(PROBE_SRC) | build
+	$(IVERILOG) -g2005 -Wall -Wno-timescale -s tb_probe -o $@ $(PROBE_SRC)
+
+probe: build/probe.vvp
 	$(VVP) -n $< $(ARGS)
 
 clean:

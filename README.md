@@ -3,7 +3,7 @@
 A soft 8088 PC/XT for the OneChipBook-12 (Altera Cyclone I EP1C12). Its first job is booting
 [ELKS](https://github.com/ghaerr/elks).
 
-**Status:** M0 (plumbing). [PLAN.md](PLAN.md) has the architecture, resource budgets, milestones
+**Status:** M1 (probe bitstream): debug bridge and SDRAM working on hardware. [PLAN.md](PLAN.md) has the architecture, resource budgets, milestones
 and open questions.
 
 | Path | Contents |
@@ -13,8 +13,12 @@ and open questions.
 | `docs/vm-setup.md` | Quartus VM: second virtiofs share, remote builds |
 | `rtl/` | Verilog-2001 sources (PLL, UART, FIFO, test tops) |
 | `quartus/linktest/` | M0 bitstream: find the ESP UART, echo, baud trials |
-| `sim/` | Icarus testbenches (`make -C sim linktest`) |
+| `quartus/probe/` | M1 bitstream: debug bridge + SDRAM controller |
+| `docs/link-protocol.md` | Host↔FPGA framing and debug-bridge operations |
+| `sim/` | Icarus testbenches (`make -C sim`), including a timing-checking SDRAM model |
 | `host/linktest.py` | Host side of the link test, through the ESP bridge |
+| `host/ocb.py` | Debug-bridge client: ping, read/write/load/dump SDRAM, memtest, baud |
+| `host/fpga.py` | Build and flash in the VM over ssh (plus the Blaster release) |
 
 Planned directories:
 - `fw/`: BIOS configuration and the INT 13h option ROM.
