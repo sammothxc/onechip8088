@@ -43,21 +43,22 @@ READ and WRITE addresses are `{space (1 byte), offset (3 bytes)}`:
 | Space | Contents |
 |---|---|
 | 0x00 | SDRAM, 32 MB (offsets up to 0x1FFFFFF) |
-| 0x01 | Text VRAM, 4 KB: 2048 cells of {character, attribute}, mirrored across the space |
+| 0x01 | Text memory: SDRAM B8000-BFFFF (32 KB, 16384 cells of {character, attribute}), mirrored across the space. The display fetches its rows from here |
 | 0x02 | Video registers (below) |
 | 0x03 | Board registers (below) |
 | other | Reads return FF; writes are ignored |
 
-Video registers (space 2, byte offsets). They are the 6845-style state the CGA emulation will
-expose on I/O ports later.
+Video registers (space 2, byte offsets): the display state the host sets while the 8088 is held.
+While it runs, the display follows the CPU's CRTC (ports 3D4h/3D5h) instead.
 
 | Offset | Register |
 |---|---|
-| 0–1 | Start cell (11 bits, little-endian): the first cell shown (CRTC R12/R13) |
-| 2–3 | Cursor cell (11 bits; R14/R15). The default is 0x7FF, off-screen |
+| 0–1 | Start cell (14 bits, little-endian; CRTC R12/R13). Reads return the start on screen now (the CPU's, while it runs) |
+| 2–3 | Cursor cell (14 bits; R14/R15). The default is 0x3FFF, off-screen |
 | 4 | Cursor first scanline (0–15); bit 5 turns the cursor off |
 | 5 | Cursor last scanline (0–15) |
-| 6 | Bit 0: attribute bit 7 blinks (otherwise it gives a bright background). Bit 1: video on |
+| 6 | Bit 0: attribute bit 7 blinks (otherwise it gives a bright background). Bit 1: video on. Bit 2: 128x48 full-panel layout (otherwise 80x25, centred) |
+| 7 | Read: bit 7 = the layout on screen now is 128x48 (the CPU's CRTC R1 > 80, while it runs) |
 
 Board registers (space 3, byte offsets):
 

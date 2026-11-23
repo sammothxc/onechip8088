@@ -22,9 +22,11 @@
                                       disk from IMG and bridge COM1 to this terminal (soc bitstream)
   ocb.py serve [--disk IMG]           keep serving a running 8088 (disk + COM1), no reload
   ocb.py cpu stop|run|where           hold or release the 8088, or sample its CS:IP
-  ocb.py sdflash [--image IMG]        hold the 8088 and write the firmware (tools/mksd.py layout)
+  ocb.py sdflash [--image IMG [--base OLD]]
+                                      hold the 8088 and write the firmware (tools/mksd.py layout)
                                       into the card's MBR gap; with --image, first the image's
-                                      non-empty sectors (zero sectors are skipped)
+                                      non-empty sectors, or with --base (the image already on
+                                      the card) every sector that differs, zeros included
   ocb.py sdboot [--cc N]              reset the 8088 into the boot ROM (boots from the SD card,
                                       as at power-up); then COM1 console like serve
   ocb.py sdinfo                       initialize the SD card; type, capacity, CID
@@ -84,7 +86,6 @@ SET2_E0 = {0x11: "RAlt", 0x14: "RCtrl", 0x70: "Insert", 0x71: "Delete", 0x6B: "L
            0x6C: "Home", 0x69: "End", 0x75: "Up", 0x72: "Down", 0x7D: "PgUp", 0x7A: "PgDn",
            0x74: "Right", 0x4A: "KP/", 0x5A: "KPEnter", 0x1F: "LWin", 0x27: "RWin", 0x2F: "Menu",
            0x7C: "PrtSc", 0x12: "(PrtSc shift)"}
-COLS, ROWS = 80, 25
 
 END, ESC, ESC_END, ESC_ESC = 0xC0, 0xDB, 0xDC, 0xDD
 
@@ -429,12 +430,22 @@ def set_baud(br, esp, target):
 
 
 # ------------------------------------------------------------------ booting the PC
+def screen_geometry(br):
+    """(start cell, columns, rows) of the text on screen now: 80x25, or 128x48 full-panel."""
+    start, ctl = struct.unpack("<H4xH", br.read(VREGS, 8))
+    return start & 0x3FFF, *((128, 48) if ctl & 0x8000 else (80, 25))
+
+
 def print_screen(br, title=""):
-    start = struct.unpack("<H", br.read(VREGS, 2))[0] & 0x7FF
-    cells = br.read(VRAM, 4096)
+    start, cols, rows = screen_geometry(br)
+    n = cols * rows * 2
+    a = start * 2 & 0x7FFF                      # text memory: 32 KB at B8000, wrapping
+    cells = br.read(VRAM + a, min(n, 0x8000 - a))
+    if len(cells) < n:
+        cells += br.read(VRAM, n - len(cells))
     print(f"---- screen {title}")
-    for r in range(ROWS):
-        row = bytes(cells[((start + r * COLS + c) & 0x7FF) * 2] for c in range(COLS))
+    for r in range(rows):
+        row = bytes(cells[(r * cols + c) * 2] for c in range(cols))
         print(row.decode("cp437").translate({i: "." for i in range(32)}).rstrip())
     sys.stdout.flush()
 
@@ -582,6 +593,8 @@ def main():
     p = sub.add_parser("post"); p.add_argument("value", type=num)
     p = sub.add_parser("sdflash"); p.add_argument("--image")
     p.add_argument("--start", type=num, default=0, help="resume: skip image sectors below this LBA")
+    p.add_argument("--base", help="the image already on the card: write only the sectors that differ "
+                                  "(zero ones included)")
     p.add_argument("--baud", type=int, default=0)
     p = sub.add_parser("sdboot")
     p.add_argument("--disk", default=os.path.expanduser(
@@ -651,9 +664,11 @@ def main():
         data = bytearray()
         for ch in raw:
             data += bytes([ord(ch) if ord(ch) < 256 else 0x3F, a.attr])
-        br.write(VRAM + (a.row * COLS + a.col) * 2, bytes(data))
+        start, cols, rows = screen_geometry(br)
+        br.write(VRAM + ((start + a.row * cols + a.col) * 2 & 0x7FFF), bytes(data))
     elif a.cmd == "cls":
-        br.write(VRAM, bytes([0x20, a.attr]) * (COLS * ROWS))
+        start, cols, rows = screen_geometry(br)
+        br.write(VRAM, bytes([0x20, a.attr]) * (128 * 48))
     elif a.cmd == "board":
         b = br.read(BOARD, 6)
         mode = {0: "status", 1: "POST code", 2: f"value {b[0]:#04x}"}.get(b[1] & 3, "?")
@@ -722,9 +737,17 @@ def main():
                 img = open(a.image, "rb").read()
                 if img[510:512] != b"\x55\xAA":
                     sys.exit(f"{a.image}: no MBR signature")
+                if a.base:
+                    base = open(a.base, "rb").read()
+                    base += bytes(max(0, len(img) - len(base)))
+                    want = lambda i: img[i * 512:(i + 1) * 512] != base[i * 512:(i + 1) * 512]
+                    what = f"sectors of {a.image} that differ from {a.base}"
+                else:
+                    want = lambda i: any(img[i * 512:(i + 1) * 512])
+                    what = f"non-empty sectors of {a.image}"
                 secs = [i for i in range(len(img) // 512)
-                        if (i == 0 or i > nfw) and i >= a.start and any(img[i * 512:(i + 1) * 512])]
-                print(f"writing {len(secs)} non-empty sectors of {a.image}")
+                        if (i == 0 or i > nfw) and i >= a.start and want(i)]
+                print(f"writing {len(secs)} {what}")
                 for k, i in enumerate(secs):
                     put(i, img[i * 512:(i + 1) * 512])
                     if k % 500 == 0 and k:

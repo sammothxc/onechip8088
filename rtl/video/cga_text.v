@@ -1,5 +1,12 @@
-// CGA-style 80x25 text renderer on the 1024x768 LCD: 8x16 cells (CP437 font), 640x400 centred
-// (192 px left and right, 184 px top and bottom), black border.
+// CGA-style text renderer on the 1024x768 LCD, 8x16 cells (CP437 font), in one of two layouts:
+//   reg_wide = 0: 80x25, 640x400 centred (192 px left and right, 184 px top and bottom)
+//   reg_wide = 1: 128x48, the whole panel
+//
+// Cells come from a 256-word line buffer: two halves of 128 cells, for even and odd text rows.
+// The buffer is filled on the system clock (lb_*) by a fetcher that copies rows out of SDRAM.
+// This module asks for them: fr_tgl toggles with fr_row = the row wanted, once in vertical
+// blanking for row 0, and at the start of each row r for row r + 1, so a row has a whole
+// 16-line row time (331 us) to arrive in the half that isn't on screen.
 //
 // Runs entirely on the pixel clock. The register inputs (start, cursor, shape, control) come from
 // the system clock and are quasi-static. They are synchronized here and may tear for a frame when
@@ -12,7 +19,7 @@
 // The 16 colors are the standard CGA RGBI palette (with brown) on the 6-6-6 DAC.
 //
 // Pipeline (pixel clocks after timing's registered outputs):
-//   A: cell address and cell-relative x/y        B: VRAM read
+//   A: cell address and cell-relative x/y        B: line buffer read
 //   C: font ROM read, attribute latched           D: pixel -> colour -> RGB registers
 // hsync/vsync go through the same four stages so they stay aligned with the colour.
 `ifndef FONT_HEX
@@ -23,15 +30,20 @@ module cga_text (
     input  wire        pclk,
     input  wire        prst,                // pixel-domain reset, active high
 
-    input  wire [10:0] reg_start,           // first cell shown (CRTC R12/R13), in cells
-    input  wire [10:0] reg_cursor,          // cursor cell (CRTC R14/R15)
+    input  wire [13:0] reg_start,           // first cell shown (CRTC R12/R13), in cells
+    input  wire [13:0] reg_cursor,          // cursor cell (CRTC R14/R15)
+    input  wire        reg_wide,            // 128x48 full-panel layout
     input  wire [4:0]  reg_cur_start,       // first cursor scanline (0-15); bit 4 = cursor off
     input  wire [3:0]  reg_cur_end,         // last cursor scanline
     input  wire        reg_blink,           // attribute bit 7 = blink (1) or bright background (0)
     input  wire        reg_enable,          // 0: blank the text area
 
-    output wire [10:0] vram_addr,
-    input  wire [15:0] vram_data,           // one pixel clock after vram_addr
+    input  wire        lb_wclk,             // line buffer write port (system clock)
+    input  wire        lb_we,
+    input  wire [7:0]  lb_waddr,            // {row[0], column}
+    input  wire [15:0] lb_wdata,            // {attribute, character}
+    output reg         fr_tgl,              // row fetch request (pixel clock; fr_row is held
+    output reg  [5:0]  fr_row,              // until the next request, >= 16 lines later)
 
     output reg  [5:0]  r,
     output reg  [5:0]  g,
@@ -42,17 +54,18 @@ module cga_text (
     output reg         st_vblank,           // for CGA status port 3DAh (pixel clock domain):
     output reg         st_blank             //   vertical blank; outside the 640x400 text area
 );
-    localparam X0 = 192, Y0 = 184, W = 640, H = 400;
 
     // ---- register inputs into this clock domain
-    reg [10:0] s_start0,  s_start;
-    reg [10:0] s_cursor0, s_cursor;
+    reg [13:0] s_start0,  s_start;
+    reg [13:0] s_cursor0, s_cursor;
+    reg        s_wide0,   s_wide;
     reg [4:0]  s_cs0,     s_cs;
     reg [3:0]  s_ce0,     s_ce;
     reg [1:0]  s_ctl0,    s_ctl;
     always @(posedge pclk) begin
         s_start0  <= reg_start;     s_start  <= s_start0;
         s_cursor0 <= reg_cursor;    s_cursor <= s_cursor0;
+        s_wide0   <= reg_wide;      s_wide   <= s_wide0;
         s_cs0     <= reg_cur_start; s_cs     <= s_cs0;
         s_ce0     <= reg_cur_end;   s_ce     <= s_ce0;
         s_ctl0    <= {reg_enable, reg_blink};
@@ -87,6 +100,13 @@ module cga_text (
     wire cur_phase   = frame[3];
     wire blink_phase = frame[4];
 
+    // ---- layout
+    wire [10:0] X0   = s_wide ? 11'd0    : 11'd192;
+    wire [9:0]  Y0   = s_wide ? 10'd0    : 10'd184;
+    wire [10:0] W    = s_wide ? 11'd1024 : 11'd640;
+    wire [9:0]  H    = s_wide ? 10'd768  : 10'd400;
+    wire [5:0]  ROWS = s_wide ? 6'd48    : 6'd25;
+
     // ---- CGA status: "display enable inactive" is approximated by being outside the text area,
     // the window where a real CGA lets software touch VRAM without snow.
     always @(posedge pclk) begin
@@ -97,30 +117,51 @@ module cga_text (
     // ---- stage A
     wire [10:0] dx = t_x - X0;
     wire [9:0]  dy = t_y - Y0;
-    wire        in_area = (t_x >= X0) && (t_x < X0 + W) && (t_y >= Y0) && (t_y < Y0 + H);
+    wire        in_area_y = (t_y >= Y0) && (t_y < Y0 + H);
+    wire        in_area = (t_x >= X0) && (t_x < X0 + W) && in_area_y;
     wire [6:0]  col = dx[9:3];
-    wire [4:0]  row = dy[8:4];
-    wire [10:0] row80 = {row, 6'b0} + {2'b0, row, 4'b0};    // row * 80
+    wire [5:0]  row = dy[9:4];
+    wire [13:0] rowoff = s_wide ? {1'b0, row, 7'b0}                    // row * 128
+                                : {2'b0, row, 6'b0} + {4'b0, row, 4'b0};  // row * 80
 
-    reg [10:0] a_cell;
+    // ---- row fetch requests
+    always @(posedge pclk) begin
+        if (prst) begin
+            fr_tgl <= 1'b0; fr_row <= 6'd0;
+        end else if (t_x == 11'd0) begin
+            if (t_y == 10'd780) begin                               // vertical blanking
+                fr_row <= 6'd0; fr_tgl <= ~fr_tgl;
+            end else if (in_area_y && dy[3:0] == 4'd0 && row + 6'd1 < ROWS) begin
+                fr_row <= row + 6'd1; fr_tgl <= ~fr_tgl;
+            end
+        end
+    end
+
+    // ---- line buffer
+    (* ramstyle = "M4K" *) reg [15:0] lbuf [0:255];
+    reg [15:0] lb_q;
+    always @(posedge lb_wclk) if (lb_we) lbuf[lb_waddr] <= lb_wdata;
+
+    reg [13:0] a_cell;
+    reg [7:0]  a_lb;
     reg [2:0]  a_xb;
     reg [3:0]  a_yl;
     reg        a_in, a_hs, a_vs;
     always @(posedge pclk) begin
-        a_cell <= s_start + row80 + {4'b0, col};
+        a_cell <= s_start + rowoff + {7'b0, col};
+        a_lb   <= {row[0], col};
         a_xb   <= dx[2:0];
         a_yl   <= dy[3:0];
         a_in   <= in_area && s_ctl[1];
         a_hs   <= t_hs;
         a_vs   <= t_vs;
     end
-    assign vram_addr = a_cell;
-
-    // ---- stage B: VRAM read
+    // ---- stage B: line buffer read
     reg [2:0]  b_xb;
     reg [3:0]  b_yl;
     reg        b_in, b_hs, b_vs, b_cur;
     always @(posedge pclk) begin
+        lb_q  <= lbuf[a_lb];
         b_xb  <= a_xb;
         b_yl  <= a_yl;
         b_in  <= a_in;
@@ -138,8 +179,8 @@ module cga_text (
     reg [2:0]  c_xb;
     reg        c_in, c_hs, c_vs, c_cur;
     always @(posedge pclk) begin
-        c_bits <= font[{vram_data[7:0], b_yl}];
-        c_attr <= vram_data[15:8];
+        c_bits <= font[{lb_q[7:0], b_yl}];
+        c_attr <= lb_q[15:8];
         c_xb   <= b_xb;
         c_in   <= b_in;
         c_hs   <= b_hs;

@@ -356,6 +356,17 @@ keyboard.**
   EU read it, so any memory latency or contention corrupted data loads. `tb_sst` now accepts
   `+waits=N` and passes the same at 0-31 wait states.
 
+**Display 2026-11-22: 128x48 full-panel text works on hardware (DIP SW2 ON at boot).**
+- Text memory is SDRAM at B8000-BFFFF (32 KB). A row fetcher copies each text row into a 256-word
+  line buffer one row ahead (~27 us of a 331 us row), sharing the arbiter round-robin. The 4 KB
+  on-chip VRAM is gone: 44/52 M4K. `tb_soc +vidcheck` compares every displayed cell with SDRAM.
+- CRTC R1 > 80 selects 128x48 (1024x768, no border); the BIOS mode set keeps 80x25 centred.
+  `fw/sdrom.asm` switches when SW2 is ON (DIP port 2C5h): R1/R6, BIOS data 4Ah/4Ch/84h, and it
+  re-lays the POST text. ELKS needs `elks-patches/elks-console-rows.patch` for 48 rows; ELKS
+  0.9.3-dev (master a3d49403, stock ibmpc-1440 config, patched) boots to login in 5.1 s from SD.
+- The user's own ELKS image hangs because of its .config: master with the stock config boots.
+- Next: SW4 = 80x25 stretched to 960x750 (12x30 cells); SW1 = turbo.
+
 **M4 met 2026-11-22: power-on to an ELKS login from the SD card, with no host involved.**
 - At power-up the CPU starts by itself in a 1 KB boot ROM (`fw/sdboot.asm`, built into the
   bitstream, overlaid on FFC00-FFFFF). It initializes the card, reads the header at LBA 1, loads

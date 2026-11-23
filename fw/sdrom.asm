@@ -77,6 +77,7 @@ init:
         mov     [41h*4+2], cs
         sti
         inc     byte [0475h]
+        call    wide_text
         mov     si, banner
         call    puts
         mov     ax, CYLS * HEADS * SPT / 2048
@@ -100,6 +101,67 @@ init:
         pop     bx
         pop     ax
         retf
+
+; wide_text: if DIP SW2 is ON, switch to the 128x48 full-panel text layout: CRTC R1 = 128 and
+; R6 = 48, BIOS data columns 128 / page size 12288 / rows - 1 = 47 (0040:0084), and move the
+; 80-column text already on screen into 128-column rows. DS = 0.
+wide_text:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    es
+        mov     dx, 2C5h
+        in      al, dx
+        test    al, 02h
+        jz      .out
+        mov     dx, 3D4h
+        mov     ax, 8001h               ; R1 = 128
+        out     dx, ax
+        mov     ax, 3006h               ; R6 = 48
+        out     dx, ax
+        mov     word [044Ah], 128
+        mov     word [044Ch], 128 * 48 * 2
+        mov     byte [0484h], 47
+        push    ds
+        mov     ax, 0B800h
+        mov     ds, ax
+        mov     es, ax
+        cld
+        mov     di, 25 * 256            ; rows 25-47: blank
+        mov     cx, 23 * 128
+        mov     ax, 0720h
+        rep     stosw
+        mov     bx, 24                  ; rows 24..0: 80 cells from row * 160 to row * 256
+.row:   mov     ax, 160
+        mul     bx
+        mov     si, ax
+        add     si, 158
+        mov     di, bx
+        mov     cl, 8
+        shl     di, cl
+        add     di, 158
+        mov     cx, 80
+        std                             ; backwards: the destination is above the source
+        rep     movsw
+        cld
+        add     di, 2 + 160             ; columns 80-127: blank
+        mov     cx, 48
+        mov     ax, 0720h
+        rep     stosw
+        dec     bx
+        jns     .row
+        pop     ds
+.out:   pop     es
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
 
 puts:   cs lodsb
         or      al, al

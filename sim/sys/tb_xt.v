@@ -32,7 +32,8 @@ module tb_xt;
 
     wire        com_tx_valid;
     wire [7:0]  com_tx_data, post;
-    wire [10:0] crt_start, crt_cursor;
+    wire [13:0] crt_start, crt_cursor;
+    wire        crt_wide;
     wire [5:0]  crt_cs;
     wire [3:0]  crt_ce;
     wire [1:0]  crt_ctl;
@@ -60,7 +61,7 @@ module tb_xt;
         .kb_valid (kb_valid), .kb_code (kb_code), .kb_ready (kb_ready), .spk (spk),
         .com_tx_valid (com_tx_valid), .com_tx_data (com_tx_data), .com_tx_ready (1'b1),
         .com_rx_valid (1'b0), .com_rx_data (8'h00), .com_rx_ready (),
-        .crt_start (crt_start), .crt_cursor (crt_cursor), .crt_cur_start (crt_cs),
+        .crt_start (crt_start), .crt_cursor (crt_cursor), .crt_wide (crt_wide), .crt_cur_start (crt_cs),
         .crt_cur_end (crt_ce), .crt_ctl (crt_ctl), .vid_vblank (vblank),
         .vid_blank (vblank || vcount[4]),
         .ld_req (ld_req), .ld_cmd (ld_cmd), .ld_lba (ld_lba), .ld_count (ld_count),
@@ -71,11 +72,10 @@ module tb_xt;
 
     // ---------------------------------------------------------------- memory
     reg [7:0] ram  [0:(1<<20)-1];
-    reg [7:0] vram [0:4095];
     integer i, wn = 0;
     initial begin
         for (i = 0; i < (1<<20); i = i + 1) ram[i] = 8'h00;
-        for (i = 0; i < 4096; i = i + 2) begin vram[i] = 8'h20; vram[i+1] = 8'h07; end
+        for (i = 0; i < 32768; i = i + 2) begin ram[20'hB8000 + i] = 8'h20; ram[20'hB8001 + i] = 8'h07; end
         $readmemh("build/bios.hex", ram, 20'hFC000);
         $readmemh("build/linkdisk.hex", ram, 20'hC8000);
     end
@@ -117,13 +117,7 @@ module tb_xt;
         if (m_req && !m_ack) begin
             if (wn == 0) begin
                 m_ack <= 1'b1;
-                if (m_space == 8'd1) begin
-                    if (m_we) begin
-                        if (m_be[0]) vram[{m_addr[10:0], 1'b0}] <= m_wdata[7:0];
-                        if (m_be[1]) vram[{m_addr[10:0], 1'b1}] <= m_wdata[15:8];
-                    end
-                    m_rdata <= {vram[{m_addr[10:0], 1'b1}], vram[{m_addr[10:0], 1'b0}]};
-                end else begin
+                begin
                     if (m_we) begin
                         if (m_be[0]) ram[{m_addr[18:0], 1'b0}] <= m_wdata[7:0];
                         if (m_be[1]) ram[{m_addr[18:0], 1'b1}] <= m_wdata[15:8];
@@ -138,13 +132,14 @@ module tb_xt;
 
     // ---------------------------------------------------------------- observers
     task dump_screen;
-        integer r, c;
+        integer r, c, cols, rows;
         reg [7:0] ch;
         begin
-            $display("---- screen (start %0d, cursor %0d) ----", crt_start, crt_cursor);
-            for (r = 0; r < 25; r = r + 1) begin
-                for (c = 0; c < 80; c = c + 1) begin
-                    ch = vram[((crt_start + r * 80 + c) & 11'h7FF) * 2];
+            cols = crt_wide ? 128 : 80; rows = crt_wide ? 48 : 25;
+            $display("---- screen (%0dx%0d, start %0d, cursor %0d) ----", cols, rows, crt_start, crt_cursor);
+            for (r = 0; r < rows; r = r + 1) begin
+                for (c = 0; c < cols; c = c + 1) begin
+                    ch = ram[20'hB8000 + (((crt_start + r * cols + c) * 2) & 16'h7FFF)];
                     $write("%c", (ch >= 8'h20 && ch < 8'h7F) ? ch : 8'h2E);
                 end
                 $write("|\n");

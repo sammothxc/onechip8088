@@ -417,7 +417,7 @@ module probe (
     assign mack   = sd_ack | l_ack;
     assign mrdata = l_ack ? l_rdata : sd_rdata;
 
-    cga_text vid (
+    cga_text_vram vid (
         .pclk          (pclk),
         .prst          (prst),
         .reg_start     (v_start),

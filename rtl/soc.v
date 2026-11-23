@@ -1,10 +1,12 @@
-// onechip8088 SoC (M3): the M1 probe (debug bridge, SDRAM, CGA text video, SD/SPI, PS/2 capture,
+// onechip8088 SoC: the M1 probe (debug bridge, SDRAM, CGA text video, SD/SPI, PS/2 capture,
 // LEDs/DIP) plus the PC/XT (xt_core: MCL86 + chipset), sharing memory through an arbiter.
 //
 //   host <-Wi-Fi-> ESP <-UART-> link (SLIP/CRC) <-> bridge -+-> arbiter -+-> sdram -> 32 MB SDRAM
-//                                     channel 1 = COM1      |            +-> VRAM, video and
-//                                                 xt_core --+                board registers
-//   keyboard MCU -> ps2_rx -> kbd_xlat (set 2 -> 1) -> PPI      VRAM -> cga_text -> LCD
+//                                     channel 1 = COM1      |            |   (text memory at B8000)
+//                                                 xt_core --+            +-> boot ROM, video and
+//                                        video row fetcher -+                board registers
+//   keyboard MCU -> ps2_rx -> kbd_xlat (set 2 -> 1) -> PPI
+//   SDRAM B8000 -> row fetcher -> line buffer -> cga_text (80x25 or 128x48) -> LCD
 //
 // Two ways to start the PC:
 //   standalone: at power-up the CPU starts by itself (once SDRAM is ready) in the 1 KB boot ROM,
@@ -225,7 +227,8 @@ module soc #(
     wire [23:0] c_maddr;
     wire [15:0] c_mwdata;
     wire [1:0]  c_mbe;
-    wire [10:0] crt_start, crt_cursor;
+    wire [13:0] crt_start, crt_cursor;
+    wire        crt_wide;
     wire [5:0]  crt_cs;
     wire [3:0]  crt_ce;
     wire [1:0]  crt_ctl;
@@ -246,14 +249,20 @@ module soc #(
     //   2C2  SPI clock divider (SCLK = 42.95 MHz / (2 x n)); 54 = 398 kHz, 2 = 10.7 MHz
     //   2C3  bit 0 boot ROM overlay (power-up 1; writing 0 hands FFC00-FFFFF back to SDRAM and
     //        write-protects C0000-FFFFF);  read: bit 0 overlay
+    //   2C5  read: the DIP switches (bit 0 = SW1; ON = 1). SW1: turbo (planned); SW2: 128x48
+    //        text at boot (fw/sdrom.asm); SW3 is the LCD scaler's scanline switch, not ours.
+    reg [7:0] dip_s0, dip_s;
+    always @(posedge clk) begin dip_s0 <= dip; dip_s <= dip_s0; end
     wire dev_data = (dev_a == 4'd0) || (dev_a == 4'd4);
     wire dev_wait = dev_cs && dev_data && (spi_busy || cspi_start);
     always @* begin
-        case (dev_a[1:0])
-            2'd0: dev_dout = spi_rx;                 // 2C0 and 2C4
-            2'd1: dev_dout = {7'd0, spi_busy | cspi_start};
-            2'd2: dev_dout = cspi_div;
-            default: dev_dout = {7'd0, boot_overlay};
+        case (dev_a)
+            4'd0, 4'd4: dev_dout = spi_rx;
+            4'd1: dev_dout = {7'd0, spi_busy | cspi_start};
+            4'd2: dev_dout = cspi_div;
+            4'd3: dev_dout = {7'd0, boot_overlay};
+            4'd5: dev_dout = dip_s;
+            default: dev_dout = 8'hFF;
         endcase
     end
     wire        ld_req;
@@ -276,7 +285,7 @@ module soc #(
         .kb_valid (x1_valid), .kb_code (x1_data), .kb_ready (x1_ready), .spk (spk),
         .com_tx_valid (com_tx_valid), .com_tx_data (com_tx_data), .com_tx_ready (ctx_n != 5'd16),
         .com_rx_valid (crx_valid), .com_rx_data (crx_data), .com_rx_ready (com_rx_ready),
-        .crt_start (crt_start), .crt_cursor (crt_cursor), .crt_cur_start (crt_cs),
+        .crt_start (crt_start), .crt_cursor (crt_cursor), .crt_wide (crt_wide), .crt_cur_start (crt_cs),
         .crt_cur_end (crt_ce), .crt_ctl (crt_ctl), .vid_vblank (vbl_s[1]), .vid_blank (blk_s[1]),
         .ld_req (ld_req), .ld_cmd (ld_cmd), .ld_lba (ld_lba), .ld_count (ld_count),
         .ld_addr (ld_addr), .ld_done (ld_done), .ld_err (ld_err),
@@ -285,57 +294,66 @@ module soc #(
         .irq_ext (6'd0), .post (xt_post), .cpu_halted_dbg (), .dbg_cs (cpu_cs), .dbg_ip (cpu_ip)
     );
 
-    reg [7:0] dip_s0, dip_s;
-    always @(posedge clk) begin dip_s0 <= dip; dip_s <= dip_s0; end
     assign dac_l = spk ? 6'h24 : 6'h1C;        // PC speaker (the laptop's knob sets the volume)
     assign dac_r = dac_l;
 
     // ---------------------------------------------------------------- memory arbiter
-    // Two masters with the same hold-until-ack protocol; the one not served last wins a tie.
-    localparam G_NONE = 2'd0, G_CPU = 2'd1, G_BR = 2'd2;
+    // Three masters with the same hold-until-ack protocol: the CPU and the bridge (the one not
+    // served last wins a tie), and the video row fetcher, which takes every other slot at most
+    // when others are waiting (a row of 128 words then takes ~55 us of its 331 us).
+    localparam G_NONE = 2'd0, G_CPU = 2'd1, G_BR = 2'd2, G_VID = 2'd3;
     reg  [1:0] grant;
-    reg        last_cpu;
+    reg        last_cpu, last_vid;
     wire       mack;
+    wire       vf_req;
+    wire [13:0] vf_addr;
     always @(posedge clk) begin
         if (rst) begin
-            grant <= G_NONE; last_cpu <= 1'b0;
+            grant <= G_NONE; last_cpu <= 1'b0; last_vid <= 1'b0;
         end else case (grant)
             G_NONE:
-                if (c_mreq && (!b_mreq || !last_cpu)) begin grant <= G_CPU; last_cpu <= 1'b1; end
-                else if (b_mreq)                      begin grant <= G_BR;  last_cpu <= 1'b0; end
+                if (vf_req && (!last_vid || !(c_mreq || b_mreq))) begin
+                    grant <= G_VID; last_vid <= 1'b1;
+                end else if (c_mreq && (!b_mreq || !last_cpu)) begin
+                    grant <= G_CPU; last_cpu <= 1'b1; last_vid <= 1'b0;
+                end else if (b_mreq) begin
+                    grant <= G_BR;  last_cpu <= 1'b0; last_vid <= 1'b0;
+                end
             default:
                 if (mack) grant <= G_NONE;
         endcase
     end
     wire        use_cpu = (grant == G_CPU);
-    wire        mreq    = use_cpu ? c_mreq : (grant == G_BR) ? b_mreq : 1'b0;
-    wire        mwe     = use_cpu ? c_mwe    : b_mwe;
-    wire [7:0]  mspace  = use_cpu ? c_mspace : b_mspace;
-    wire [23:0] maddr   = use_cpu ? c_maddr  : b_maddr;
+    wire        use_vid = (grant == G_VID);
+    wire        mreq    = use_cpu ? c_mreq : (grant == G_BR) ? b_mreq : use_vid ? vf_req : 1'b0;
+    wire        mwe     = use_cpu ? c_mwe    : use_vid ? 1'b0  : b_mwe;
+    // the bridge's space 1 (video memory) is SDRAM at B8000: word 5C000h + offset
+    wire [7:0]  mspace  = use_cpu ? c_mspace : use_vid ? 8'd1  : b_mspace;
+    wire [23:0] maddr   = use_cpu ? c_maddr  : use_vid ? {10'd0, vf_addr} : b_maddr;
     wire [15:0] mwdata  = use_cpu ? c_mwdata : b_mwdata;
-    wire [1:0]  mbe     = use_cpu ? c_mbe    : b_mbe;
+    wire [1:0]  mbe     = use_cpu ? c_mbe    : use_vid ? 2'b11 : b_mbe;
     assign c_mack = mack && use_cpu;
     assign b_mack = mack && (grant == G_BR);
+    wire   vf_ack = mack && use_vid;
 
     // ---------------------------------------------------------------- SDRAM
-    wire        sel_sd = (mspace == 8'd0);
+    wire        sel_sd = (mspace == 8'd0) || (mspace == 8'd1);
+    wire [23:0] sd_addr = (mspace == 8'd1) ? {5'd0, 5'b10111, maddr[13:0]} : maddr;
     wire        sd_ack;
     wire [15:0] sd_rdata;
 
     sdram #(.INIT_CYCLES(SDRAM_INIT)) mem (
-        .clk (clk), .rst (rst), .req (mreq && sel_sd), .we (mwe), .addr (maddr), .wdata (mwdata),
+        .clk (clk), .rst (rst), .req (mreq && sel_sd), .we (mwe), .addr (sd_addr), .wdata (mwdata),
         .be (mbe), .ack (sd_ack), .rdata (sd_rdata), .ready (mready),
         .sdram_cke (sdram_cke), .sdram_cs_n (sdram_cs_n), .sdram_ras_n (sdram_ras_n),
         .sdram_cas_n (sdram_cas_n), .sdram_we_n (sdram_we_n), .sdram_ba (sdram_ba),
         .sdram_a (sdram_a), .sdram_dqm ({sdram_udqm, sdram_ldqm}), .sdram_dq (sdram_dq)
     );
 
-    // ---------------------------------------------------------------- VRAM, video and board registers
+    // ---------------------------------------------------------------- boot ROM, video and board registers
     reg         l_busy, l_ack;
     reg  [15:0] l_rdata;
     wire        l_go = mreq && !sel_sd && !l_busy && !l_ack;
-    wire [15:0] vram_a_q, vram_b_q;
-    wire [10:0] vram_b_addr;
 
     // 1 KB boot ROM (space 4: CPU reads of FFC00-FFFFF while the overlay is on)
     reg [15:0] brom [0:511];
@@ -343,9 +361,6 @@ module soc #(
     initial $readmemh(`BOOTROM_HEX, brom);
     always @(posedge clk) brom_q <= brom[maddr[8:0]];
 
-    vram vr (.clka (clk), .addra (maddr[10:0]), .dina (mwdata),
-             .wea ((l_go && mwe && mspace == 8'd1) ? mbe : 2'b00), .douta (vram_a_q),
-             .clkb (pclk), .addrb (vram_b_addr), .doutb (vram_b_q));
 
     // keyboard capture FIFO for the host (raw set 2), as in the probe
     (* ramstyle = "logic" *) reg [7:0] kb_mem [0:15];
@@ -399,11 +414,12 @@ module soc #(
             // CPU side of the SPI port and the overlay switch
             cspi_start <= 1'b0;
             if (dev_rd && dev_a == 4'd4) begin cspi_tx <= 8'hFF; cspi_start <= 1'b1; end
-            if (dev_wr) case (dev_a[1:0])
-                2'd0: begin cspi_tx <= dev_din; cspi_start <= 1'b1; end   // (dev_wait held it until idle)
-                2'd1: cspi_cs  <= dev_din[0];
-                2'd2: cspi_div <= (dev_din == 8'd0) ? 8'd1 : dev_din;
-                default: boot_overlay <= dev_din[0];
+            if (dev_wr) case (dev_a)
+                4'd0: begin cspi_tx <= dev_din; cspi_start <= 1'b1; end   // (dev_wait held it until idle)
+                4'd1: cspi_cs  <= dev_din[0];
+                4'd2: cspi_div <= (dev_din == 8'd0) ? 8'd1 : dev_din;
+                4'd3: boot_overlay <= dev_din[0];
+                default: ;
             endcase
             if (!cpu_run) cspi_cs <= 1'b0;
             if (kb_pop)
@@ -440,47 +456,48 @@ module soc #(
     end
 
     // video registers (space 2), used while the CPU is held
-    reg [10:0] v_start, v_cursor;
+    reg [13:0] v_start, v_cursor;
     reg [5:0]  v_cs;
     reg [3:0]  v_ce;
-    reg [1:0]  v_ctl;
+    reg [2:0]  v_ctl;                       // {wide, video on, blink}
     reg [15:0] v_rd;
+    wire        vid_wide  = cpu_run ? crt_wide  : v_ctl[2];
+    wire [13:0] vid_start = cpu_run ? crt_start : v_start;
     always @* begin
         case (maddr[1:0])
-            2'd0: v_rd = {5'd0, v_start};
-            2'd1: v_rd = {5'd0, v_cursor};
+            2'd0: v_rd = {2'd0, vid_start};               // the start on screen now
+            2'd1: v_rd = {2'd0, v_cursor};
             2'd2: v_rd = {4'd0, v_ce, 2'b00, v_cs};
-            default: v_rd = {14'd0, v_ctl};
+            default: v_rd = {vid_wide, 12'd0, v_ctl};     // bit 15: the layout on screen now
         endcase
     end
 
     always @(posedge clk) begin
         l_ack <= 1'b0;
         if (rst) begin
-            l_busy <= 1'b0; v_start <= 11'd0; v_cursor <= 11'h7FF; v_cs <= 6'd14; v_ce <= 4'd15;
-            v_ctl <= 2'b11; l_rdata <= 16'h0000;
+            l_busy <= 1'b0; v_start <= 14'd0; v_cursor <= 14'h3FFF; v_cs <= 6'd14; v_ce <= 4'd15;
+            v_ctl <= 3'b011; l_rdata <= 16'h0000;
         end else if (l_go) begin
             l_busy <= 1'b1;
             if (mwe && mspace == 8'd2) case (maddr[1:0])
                 2'd0: begin
                     if (mbe[0]) v_start[7:0]  <= mwdata[7:0];
-                    if (mbe[1]) v_start[10:8] <= mwdata[10:8];
+                    if (mbe[1]) v_start[13:8] <= mwdata[13:8];
                 end
                 2'd1: begin
                     if (mbe[0]) v_cursor[7:0]  <= mwdata[7:0];
-                    if (mbe[1]) v_cursor[10:8] <= mwdata[10:8];
+                    if (mbe[1]) v_cursor[13:8] <= mwdata[13:8];
                 end
                 2'd2: begin
                     if (mbe[0]) v_cs <= mwdata[5:0];
                     if (mbe[1]) v_ce <= mwdata[11:8];
                 end
-                default: if (mbe[0]) v_ctl <= mwdata[1:0];
+                default: if (mbe[0]) v_ctl <= mwdata[2:0];
             endcase
         end else if (l_busy) begin
             l_busy  <= 1'b0;
             l_ack   <= 1'b1;
-            l_rdata <= (mspace == 8'd1) ? vram_a_q :
-                       (mspace == 8'd2) ? v_rd :
+            l_rdata <= (mspace == 8'd2) ? v_rd :
                        (mspace == 8'd3) ? b_rd :
                        (mspace == 8'd4) ? brom_q : 16'hFFFF;
         end
@@ -489,17 +506,56 @@ module soc #(
     assign mack   = sd_ack | l_ack;
     assign mrdata = l_ack ? l_rdata : sd_rdata;
 
+    // ---------------------------------------------------------------- video row fetcher
+    // On each request from the renderer (a toggle from the pixel clock), copy one text row of
+    // 80 or 128 cells from SDRAM (B8000 + start + row * columns, wrapping in 32 KB) into the
+    // line buffer half for that row's parity.
+    wire        fr_tgl;
+    wire [5:0]  fr_row;
+    reg  [2:0]  fr_s;
+    reg         vf_act, vf_half, lb_we;
+    reg  [6:0]  vf_col, vf_last;
+    reg  [13:0] vf_a;
+    reg  [7:0]  lb_waddr;
+    reg  [15:0] lb_wdata;
+    assign vf_req  = vf_act;
+    assign vf_addr = vf_a;
+    always @(posedge clk) begin
+        fr_s  <= {fr_s[1:0], fr_tgl};
+        lb_we <= 1'b0;
+        if (rst) begin
+            vf_act <= 1'b0; vf_col <= 7'd0; vf_last <= 7'd79; vf_half <= 1'b0; vf_a <= 14'd0;
+        end else if (!vf_act) begin
+            if (fr_s[2] ^ fr_s[1]) begin            // fr_row has been stable for >= 2 clocks
+                vf_act  <= 1'b1;
+                vf_col  <= 7'd0;
+                vf_half <= fr_row[0];
+                vf_last <= vid_wide ? 7'd127 : 7'd79;
+                vf_a    <= vid_start + (vid_wide ? {1'b0, fr_row, 7'b0}
+                                                 : {2'b0, fr_row, 6'b0} + {4'b0, fr_row, 4'b0});
+            end
+        end else if (vf_ack) begin
+            lb_we    <= 1'b1;
+            lb_waddr <= {vf_half, vf_col};
+            lb_wdata <= mrdata;
+            vf_a     <= vf_a + 14'd1;
+            vf_col   <= vf_col + 7'd1;
+            if (vf_col == vf_last) vf_act <= 1'b0;
+        end
+    end
+
     cga_text vid (
         .pclk          (pclk),
         .prst          (prst),
-        .reg_start     (cpu_run ? crt_start  : v_start),
+        .reg_start     (vid_start),
+        .reg_wide      (vid_wide),
         .reg_cursor    (cpu_run ? crt_cursor : v_cursor),
         .reg_cur_start (cpu_run ? {crt_cs[5], crt_cs[3:0]} : {v_cs[5], v_cs[3:0]}),
         .reg_cur_end   (cpu_run ? crt_ce : v_ce),
         .reg_blink     (cpu_run ? crt_ctl[0] : v_ctl[0]),
         .reg_enable    (cpu_run ? crt_ctl[1] : v_ctl[1]),
-        .vram_addr     (vram_b_addr),
-        .vram_data     (vram_b_q),
+        .lb_wclk (clk), .lb_we (lb_we), .lb_waddr (lb_waddr), .lb_wdata (lb_wdata),
+        .fr_tgl (fr_tgl), .fr_row (fr_row),
         .r (vga_r), .g (vga_g), .b (vga_b), .hsync (vga_hs), .vsync (vga_vs),
         .st_vblank     (st_vblank),
         .st_blank      (st_blank)

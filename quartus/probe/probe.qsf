@@ -28,7 +28,7 @@ set_global_assignment -name VERILOG_FILE ../../rtl/bridge.v
 set_global_assignment -name VERILOG_FILE ../../rtl/sdram.v
 set_global_assignment -name VERILOG_FILE ../../rtl/video/timing.v
 set_global_assignment -name VERILOG_FILE ../../rtl/video/vram.v
-set_global_assignment -name VERILOG_FILE ../../rtl/video/cga_text.v
+set_global_assignment -name VERILOG_FILE ../../rtl/video/cga_text_vram.v
 set_global_assignment -name VERILOG_FILE ../../rtl/spi_master.v
 set_global_assignment -name VERILOG_FILE ../../rtl/ps2_rx.v
 set_global_assignment -name VERILOG_FILE ../../rtl/probe.v

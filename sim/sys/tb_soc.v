@@ -35,11 +35,14 @@ module tb_soc;
         .clk_21m (clk), .fnr_n (fnr_n), .esp_txd (fpga_txd), .esp_rxd (host_txd),
         .led (led), .led9 (led9), .vga_r (vr), .vga_g (vg), .vga_b (vb), .vga_hs (vhs),
         .vga_vs (vvs), .sd_clk (sd_clk), .sd_mosi (sd_mosi), .sd_miso (sd_miso), .sd_cs_n (sd_cs_n),
-        .ps2_clk (ps2_clk), .ps2_data (ps2_data), .dip (8'hFF), .dac_l (dac_l), .dac_r (dac_r),
+        .ps2_clk (ps2_clk), .ps2_data (ps2_data), .dip (dip_v), .dac_l (dac_l), .dac_r (dac_r),
         .sdram_clk (s_clk), .sdram_cke (s_cke), .sdram_cs_n (s_cs_n), .sdram_ras_n (s_ras_n),
         .sdram_cas_n (s_cas_n), .sdram_we_n (s_we_n), .sdram_ba (s_ba), .sdram_a (s_a),
         .sdram_ldqm (s_ldqm), .sdram_udqm (s_udqm), .sdram_dq (s_dq)
     );
+
+    reg [7:0] dip_v;                        // +dip=hex (ON = 1); default: only SW3 (the board now)
+    initial if (!$value$plusargs("dip=%h", dip_v)) dip_v = 8'h04;
 
     sdcard_model #(.SDHC(0)) card (.sclk (sd_clk), .cs_n (sd_cs_n), .mosi (sd_mosi), .miso (sd_miso));
     reg [8*256-1:0] sd_path;
@@ -241,15 +244,38 @@ module tb_soc;
     end
 
     // ---------------------------------------------------------------- screen and POST
+    // +vidcheck: every displayed cell the renderer reads from the line buffer must match SDRAM
+    // (a row can lag by up to one row time when the CPU writes it after it was fetched)
+    integer vchk = 0, vbad = 0;
+    reg     vchk_on, p_in = 1'b0;
+    reg [13:0] p_cell;
+    initial vchk_on = $test$plusargs("vidcheck");
+    always @(posedge dut.pclk) if (vchk_on) begin
+        if (p_in) begin
+            vchk = vchk + 1;
+            if (dut.vid.lb_q !== {peek(20'hB8000 + ((p_cell * 2 + 1) & 16'h7FFF)),
+                                  peek(20'hB8000 + ((p_cell * 2) & 16'h7FFF))}) begin
+                vbad = vbad + 1;
+                if (vbad <= 5)
+                    $display("[%0d ms] vidcheck: cell %0d shows %04h, SDRAM has %02h%02h", now_ms(0),
+                             p_cell, dut.vid.lb_q, peek(20'hB8000 + ((p_cell * 2 + 1) & 16'h7FFF)),
+                             peek(20'hB8000 + ((p_cell * 2) & 16'h7FFF)));
+            end
+        end
+        p_in   <= dut.vid.a_in;
+        p_cell <= dut.vid.a_cell;
+    end
+
     task dump_screen;
-        integer r, c, cidx;
+        integer r, c, cidx, cols, rows;
         reg [7:0] ch;
         begin
-            $display("---- screen ----");
-            for (r = 0; r < 25; r = r + 1) begin
-                for (c = 0; c < 80; c = c + 1) begin
-                    cidx = (dut.crt_start + r * 80 + c) & 11'h7FF;
-                    ch = dut.vr.lo[cidx];
+            cols = dut.vid_wide ? 128 : 80; rows = dut.vid_wide ? 48 : 25;
+            $display("---- screen (%0dx%0d) ----", cols, rows);
+            for (r = 0; r < rows; r = r + 1) begin
+                for (c = 0; c < cols; c = c + 1) begin
+                    cidx = (dut.vid_start + r * cols + c) & 14'h3FFF;
+                    ch = peek(20'hB8000 + cidx * 2);
                     $write("%c", (ch >= 8'h20 && ch < 8'h7F) ? ch : 8'h2E);
                 end
                 $write("|\n");
@@ -424,6 +450,7 @@ module tb_soc;
                  now_ms(0), dut.post, dut.pc.cpu.biu.biu_register_cs, dut.pc.cpu.biu.pfq_addr_out,
                  reqs, com_bytes, polls, card.reads, card.writes, ram.errors);
         dump_screen;
+        if (vchk_on) $display("vidcheck: %0d pixels checked, %0d mismatches", vchk, vbad);
         if ($test$plusargs("history")) dump_ring;
         $finish;
     end

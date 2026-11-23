@@ -3,7 +3,7 @@
 // bridge's), so the top level can arbitrate it with the debug bridge.
 //
 // Memory map (CPU physical addresses):
-//   B8000-BFFFF  text VRAM (space 1), 4 KB mirrored. CGA has 16 KB; see PLAN.md
+//   B8000-BFFFF  text video memory: ordinary SDRAM (the display fetches rows from it)
 //   everything else  SDRAM (space 0) at the same address. C0000-FFFFF is write-protected so
 //                    the BIOS and option ROM copies the host loads there behave as ROM
 //   with boot_overlay set: reads of FFC00-FFFFF come from the 1 KB boot ROM (space 4), and
@@ -24,7 +24,7 @@ module xt_core (
     input  wire [7:0]  cc_div,
     input  wire        boot_overlay,
 
-    // memory port (space: 0 SDRAM, 1 VRAM; addr in 16-bit words; one byte lane per access)
+    // memory port (space: 0 SDRAM, 4 boot ROM; addr in 16-bit words; one byte lane per access)
     output reg         m_req,
     output reg         m_we,
     output reg  [7:0]  m_space,
@@ -49,8 +49,9 @@ module xt_core (
     output wire        com_rx_ready,
 
     // CGA register state for the renderer
-    output reg  [10:0] crt_start,       // cells
-    output reg  [10:0] crt_cursor,
+    output reg  [13:0] crt_start,       // cells (word offsets from B8000)
+    output reg  [13:0] crt_cursor,
+    output wire        crt_wide,        // R1 (characters per row) > 80: the 128x48 full-panel layout
     output wire [5:0]  crt_cur_start,   // 16-line units; bit 5 = off
     output wire [3:0]  crt_cur_end,
     output wire [1:0]  crt_ctl,         // {video on, blink}
@@ -180,7 +181,10 @@ module xt_core (
     assign dev_rd  = io_rd && sel_dev;
     assign dev_din = bus_wdata;
 
-    // ---- CGA: 6845 subset (R10-R15) plus mode, colour and status
+    // ---- CGA: 6845 subset (R1 and R6: R1 > 80 selects the 128x48 layout; R10-R15) plus mode,
+    // colour and status
+    reg [7:0] r1, r6;                   // horizontal and vertical displayed
+    assign crt_wide = (r1 > 8'd80);
     reg [4:0] crtc_idx;
     reg [6:0] r10;                      // cursor start (bits 6:5: 01/11 = no cursor)
     reg [4:0] r11;                      // cursor end
@@ -191,24 +195,28 @@ module xt_core (
     assign crt_ctl       = {mode_reg[3], mode_reg[5]};
     wire [7:0] crtc_q = (crtc_idx == 5'd10) ? {1'b0, r10} :
                         (crtc_idx == 5'd11) ? {3'b0, r11} :
-                        (crtc_idx == 5'd12) ? {5'b0, crt_start[10:8]} :
+                        (crtc_idx == 5'd1)  ? r1 :
+                        (crtc_idx == 5'd6)  ? r6 :
+                        (crtc_idx == 5'd12) ? {2'b0, crt_start[13:8]} :
                         (crtc_idx == 5'd13) ? crt_start[7:0] :
-                        (crtc_idx == 5'd14) ? {5'b0, crt_cursor[10:8]} :
+                        (crtc_idx == 5'd14) ? {2'b0, crt_cursor[13:8]} :
                         (crtc_idx == 5'd15) ? crt_cursor[7:0] : 8'h00;
 
     always @(posedge clk) begin
         if (rst) begin
             crtc_idx <= 5'd0; r10 <= 7'h06; r11 <= 5'h07;
-            crt_start <= 11'd0; crt_cursor <= 11'd0;
+            crt_start <= 14'd0; crt_cursor <= 14'd0; r1 <= 8'd80; r6 <= 8'd25;
             mode_reg <= 8'h29; colr_reg <= 8'h00; nmi_mask <= 8'h00; post <= 8'h00;
         end else if (io_wr) begin
             if (sel_crtc && !ioa[0]) crtc_idx <= bus_wdata[4:0];
             if (sel_crtc && ioa[0]) case (crtc_idx)
                 5'd10: r10 <= bus_wdata[6:0];
                 5'd11: r11 <= bus_wdata[4:0];
-                5'd12: crt_start[10:8]  <= bus_wdata[2:0];   // 4 KB VRAM: 11 bits of 14
+                5'd1:  r1 <= bus_wdata;
+                5'd6:  r6 <= bus_wdata;
+                5'd12: crt_start[13:8]  <= bus_wdata[5:0];
                 5'd13: crt_start[7:0]   <= bus_wdata;
-                5'd14: crt_cursor[10:8] <= bus_wdata[2:0];
+                5'd14: crt_cursor[13:8] <= bus_wdata[5:0];
                 5'd15: crt_cursor[7:0]  <= bus_wdata;
                 default: ;
             endcase
@@ -230,7 +238,6 @@ module xt_core (
                       sel_dev  ? dev_dout : 8'hFF;
 
     // ---------------------------------------------------------------- bus cycle sequencing
-    wire       is_vram = (bus_addr[19:15] == 5'b10111);          // B8000-BFFFF
     wire       is_rom  = (bus_addr[19:18] == 2'b11);             // C0000-FFFFF
     wire       is_boot = boot_overlay && (bus_addr[19:10] == 10'h3FF);   // FFC00-FFFFF
 
@@ -253,9 +260,9 @@ module xt_core (
                     end else begin
                         m_req   <= 1'b1;
                         m_we    <= bus_we;
-                        m_space <= (is_boot && !bus_we) ? 8'd4 : is_vram ? 8'd1 : 8'd0;
+                        m_space <= (is_boot && !bus_we) ? 8'd4 : 8'd0;
                         m_addr  <= (is_boot && !bus_we) ? {15'd0, bus_addr[9:1]} :
-                                   is_vram ? {13'd0, bus_addr[11:1]} : {5'd0, bus_addr[19:1]};
+                                   {5'd0, bus_addr[19:1]};
                         m_wdata <= {bus_wdata, bus_wdata};
                         m_be    <= bus_addr[0] ? 2'b10 : 2'b01;
                         xs      <= X_MEM;
