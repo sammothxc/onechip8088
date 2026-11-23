@@ -110,7 +110,7 @@ Cyclone I EP1C12Q240C8 resources:
 | Range | Contents |
 |---|---|
 | 00000–9FFFF | 640 KB RAM in SDRAM |
-| B8000–BFFFF | CGA text VRAM: 4 KB BRAM, mirrored. Can move to 16 KB in SDRAM later. |
+| B8000–BFFFF | CGA text memory: 32 KB of SDRAM; the display fetches rows from it. |
 | C8000–C9FFF | Our INT 13h option ROM, in SDRAM and write-protected after load |
 | F0000–FFFFF | BIOS, in SDRAM and write-protected after load |
 | Above 1 MB | Free: framebuffers, a later PicoRV32 build, and so on |
@@ -206,7 +206,7 @@ If it gets tight there are two fallbacks:
 ### Video
 
 - Your 1024×768 pipeline (`timing.v`, `char_rom`, `terminal.v`) renders an 80×25 grid of 8×16 cells,
-  which is 640×400 centered. Prettier 1.5× scaling can come later.
+  which is 640×400 centered. Now also 128×48 full-panel (SW2) and 80×25 stretched to 960×750 (SW4).
 - The CGA register subset sits in front of it. Attributes are 16 foreground colors, 8 background
   colors and blink, mapped onto the 6-6-6 DAC.
 - **ELKS catch:** for CGA, `console-direct.c` assumes 4 pages (16 KB). With 4 KB of VRAM we either
@@ -432,7 +432,8 @@ Still open:
 - **The multi-CPU plan:** a PicoRV32 build on the same SDRAM, video, debug bridge and link (a separate
   bitstream, shared blocks).
 - **Turbo:** 9.54 MHz.
-- **Video:** CGA graphics modes once VRAM is in SDRAM (16 KB); 1.5× text scaling.
+- **Video:** CGA graphics modes (text memory is now in SDRAM, so the space is there); 40×25 text;
+  640×480 into the LCD scaler as a softer alternative to the SW4 stretch.
 - **Sound:** PC speaker is part of M4. Adlib via jtopl only if logic room remains.
 - **Keyboard and mouse:** a soft USB host on the USB-A port is probably not worth the logic.
 
