@@ -266,6 +266,21 @@ module tb_soc;
         p_cell <= dut.vid.a_cell;
     end
 
+    // ...and in the stretched layout, the cell and font position of every pixel against
+    // (x - 32) / 12 and (y - 9) / 30, computed here independently
+    integer gchk = 0, gbad = 0, gx, gy;
+    always @(posedge dut.pclk) if (vchk_on && dut.vid.s_str && dut.vid.in_area) begin
+        gx = dut.vid.t_x - 32; gy = dut.vid.t_y - 9;
+        gchk = gchk + 1;
+        if (dut.vid.col != gx / 12 || dut.vid.row != gy / 30 ||
+            dut.vid.xb != (gx % 12) * 2 / 3 || dut.vid.yl != (gy % 30) * 8 / 15) begin
+            gbad = gbad + 1;
+            if (gbad <= 5)
+                $display("geocheck: x %0d y %0d -> col %0d row %0d xb %0d yl %0d", dut.vid.t_x,
+                         dut.vid.t_y, dut.vid.col, dut.vid.row, dut.vid.xb, dut.vid.yl);
+        end
+    end
+
     task dump_screen;
         integer r, c, cidx, cols, rows;
         reg [7:0] ch;
@@ -450,7 +465,8 @@ module tb_soc;
                  now_ms(0), dut.post, dut.pc.cpu.biu.biu_register_cs, dut.pc.cpu.biu.pfq_addr_out,
                  reqs, com_bytes, polls, card.reads, card.writes, ram.errors);
         dump_screen;
-        if (vchk_on) $display("vidcheck: %0d pixels checked, %0d mismatches", vchk, vbad);
+        if (vchk_on) $display("vidcheck: %0d pixels checked, %0d mismatches; geocheck (stretched): %0d pixels, %0d wrong",
+                              vchk, vbad, gchk, gbad);
         if ($test$plusargs("history")) dump_ring;
         $finish;
     end

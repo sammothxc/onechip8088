@@ -365,7 +365,10 @@ keyboard.**
   re-lays the POST text. ELKS needs `elks-patches/elks-console-rows.patch` for 48 rows; ELKS
   0.9.3-dev (master a3d49403, stock ibmpc-1440 config, patched) boots to login in 5.1 s from SD.
 - The user's own ELKS image hangs because of its .config: master with the stock config boots.
-- Next: SW4 = 80x25 stretched to 960x750 (12x30 cells); SW1 = turbo.
+- DIP SW4 (live) stretches 80x25 to 960x750: 12x30 cells, the 8x16 font by nearest neighbour
+  (counters, no dividers; `tb_soc +vidcheck` also checks every stretched pixel's cell and font
+  position). Confirmed on hardware.
+- Next: SW1 = turbo.
 
 **M4 met 2026-11-22: power-on to an ELKS login from the SD card, with no host involved.**
 - At power-up the CPU starts by itself in a 1 KB boot ROM (`fw/sdboot.asm`, built into the

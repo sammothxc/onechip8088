@@ -1,6 +1,9 @@
 // CGA-style text renderer on the 1024x768 LCD, 8x16 cells (CP437 font), in one of two layouts:
 //   reg_wide = 0: 80x25, 640x400 centred (192 px left and right, 184 px top and bottom)
 //   reg_wide = 1: 128x48, the whole panel
+//   reg_wide = 0 and reg_stretch = 1: 80x25 in 12x30 cells, 960x750 at (32, 9): the 8x16 font
+//     scaled by nearest neighbour (font columns 2,1,2,1,.. pixels wide; rows 7 and 15 single
+//     height, the rest doubled)
 //
 // Cells come from a 256-word line buffer: two halves of 128 cells, for even and odd text rows.
 // The buffer is filled on the system clock (lb_*) by a fetcher that copies rows out of SDRAM.
@@ -33,6 +36,7 @@ module cga_text (
     input  wire [13:0] reg_start,           // first cell shown (CRTC R12/R13), in cells
     input  wire [13:0] reg_cursor,          // cursor cell (CRTC R14/R15)
     input  wire        reg_wide,            // 128x48 full-panel layout
+    input  wire        reg_stretch,         // 80x25 stretched to 960x750 (when not wide)
     input  wire [4:0]  reg_cur_start,       // first cursor scanline (0-15); bit 4 = cursor off
     input  wire [3:0]  reg_cur_end,         // last cursor scanline
     input  wire        reg_blink,           // attribute bit 7 = blink (1) or bright background (0)
@@ -59,6 +63,7 @@ module cga_text (
     reg [13:0] s_start0,  s_start;
     reg [13:0] s_cursor0, s_cursor;
     reg        s_wide0,   s_wide;
+    reg        s_str0,    s_str;
     reg [4:0]  s_cs0,     s_cs;
     reg [3:0]  s_ce0,     s_ce;
     reg [1:0]  s_ctl0,    s_ctl;
@@ -66,6 +71,8 @@ module cga_text (
         s_start0  <= reg_start;     s_start  <= s_start0;
         s_cursor0 <= reg_cursor;    s_cursor <= s_cursor0;
         s_wide0   <= reg_wide;      s_wide   <= s_wide0;
+        s_str0    <= reg_stretch && !reg_wide;
+        s_str     <= s_str0;
         s_cs0     <= reg_cur_start; s_cs     <= s_cs0;
         s_ce0     <= reg_cur_end;   s_ce     <= s_ce0;
         s_ctl0    <= {reg_enable, reg_blink};
@@ -101,11 +108,73 @@ module cga_text (
     wire blink_phase = frame[4];
 
     // ---- layout
-    wire [10:0] X0   = s_wide ? 11'd0    : 11'd192;
-    wire [9:0]  Y0   = s_wide ? 10'd0    : 10'd184;
-    wire [10:0] W    = s_wide ? 11'd1024 : 11'd640;
-    wire [9:0]  H    = s_wide ? 10'd768  : 10'd400;
+    wire [10:0] X0   = s_wide ? 11'd0    : s_str ? 11'd32  : 11'd192;
+    wire [9:0]  Y0   = s_wide ? 10'd0    : s_str ? 10'd9   : 10'd184;
+    wire [10:0] W    = s_wide ? 11'd1024 : s_str ? 11'd960 : 11'd640;
+    wire [9:0]  H    = s_wide ? 10'd768  : s_str ? 10'd750 : 10'd400;
     wire [5:0]  ROWS = s_wide ? 6'd48    : 6'd25;
+
+    // stretched cells: counters across (0-11 per cell) and down (0-29 per row). The horizontal
+    // one restarts as t_x enters the area; the vertical one steps at the start of each line
+    // (t_x == 0), so it is valid from t_x == 1 on.
+    reg [3:0] hsub;  reg [6:0] hcol;
+    reg [4:0] vsub;  reg [5:0] vrow;
+    always @(posedge pclk) begin
+        if (t_x == X0 - 11'd1) begin
+            hsub <= 4'd0; hcol <= 7'd0;
+        end else if (hsub == 4'd11) begin
+            hsub <= 4'd0; hcol <= hcol + 7'd1;
+        end else
+            hsub <= hsub + 4'd1;
+        if (t_x == 11'd0) begin
+            if (t_y == Y0) begin
+                vsub <= 5'd0; vrow <= 6'd0;
+            end else if (vsub == 5'd29) begin
+                vsub <= 5'd0; vrow <= vrow + 6'd1;
+            end else
+                vsub <= vsub + 5'd1;
+        end
+    end
+    wire [5:0] hsub2 = {hsub, 1'b0};                       // font column = floor(hsub * 2 / 3)
+    wire [2:0] s_xb  = (hsub2 >= 6'd21) ? 3'd7 : (hsub2 >= 6'd18) ? 3'd6 : (hsub2 >= 6'd15) ? 3'd5 :
+                       (hsub2 >= 6'd12) ? 3'd4 : (hsub2 >= 6'd9)  ? 3'd3 : (hsub2 >= 6'd6)  ? 3'd2 :
+                       (hsub2 >= 6'd3)  ? 3'd1 : 3'd0;
+    reg  [3:0] s_yl;                                       // font row = floor(vsub * 8 / 15)
+    always @* begin
+        case (vsub)
+            5'd0: s_yl = 4'd0;
+            5'd1: s_yl = 4'd0;
+            5'd2: s_yl = 4'd1;
+            5'd3: s_yl = 4'd1;
+            5'd4: s_yl = 4'd2;
+            5'd5: s_yl = 4'd2;
+            5'd6: s_yl = 4'd3;
+            5'd7: s_yl = 4'd3;
+            5'd8: s_yl = 4'd4;
+            5'd9: s_yl = 4'd4;
+            5'd10: s_yl = 4'd5;
+            5'd11: s_yl = 4'd5;
+            5'd12: s_yl = 4'd6;
+            5'd13: s_yl = 4'd6;
+            5'd14: s_yl = 4'd7;
+            5'd15: s_yl = 4'd8;
+            5'd16: s_yl = 4'd8;
+            5'd17: s_yl = 4'd9;
+            5'd18: s_yl = 4'd9;
+            5'd19: s_yl = 4'd10;
+            5'd20: s_yl = 4'd10;
+            5'd21: s_yl = 4'd11;
+            5'd22: s_yl = 4'd11;
+            5'd23: s_yl = 4'd12;
+            5'd24: s_yl = 4'd12;
+            5'd25: s_yl = 4'd13;
+            5'd26: s_yl = 4'd13;
+            5'd27: s_yl = 4'd14;
+            5'd28: s_yl = 4'd14;
+            5'd29: s_yl = 4'd15;
+            default: s_yl = 4'd15;
+        endcase
+    end
 
     // ---- CGA status: "display enable inactive" is approximated by being outside the text area,
     // the window where a real CGA lets software touch VRAM without snow.
@@ -119,8 +188,11 @@ module cga_text (
     wire [9:0]  dy = t_y - Y0;
     wire        in_area_y = (t_y >= Y0) && (t_y < Y0 + H);
     wire        in_area = (t_x >= X0) && (t_x < X0 + W) && in_area_y;
-    wire [6:0]  col = dx[9:3];
-    wire [5:0]  row = dy[9:4];
+    wire [6:0]  col = s_str ? hcol : dx[9:3];
+    wire [5:0]  row = s_str ? vrow : dy[9:4];
+    wire [2:0]  xb  = s_str ? s_xb : dx[2:0];
+    wire [3:0]  yl  = s_str ? s_yl : dy[3:0];
+    wire        row_first = s_str ? (vsub == 5'd0) : (dy[3:0] == 4'd0);   // first line of a row
     wire [13:0] rowoff = s_wide ? {1'b0, row, 7'b0}                    // row * 128
                                 : {2'b0, row, 6'b0} + {4'b0, row, 4'b0};  // row * 80
 
@@ -128,10 +200,10 @@ module cga_text (
     always @(posedge pclk) begin
         if (prst) begin
             fr_tgl <= 1'b0; fr_row <= 6'd0;
-        end else if (t_x == 11'd0) begin
+        end else if (t_x == 11'd2) begin                            // (vrow/vsub are valid)
             if (t_y == 10'd780) begin                               // vertical blanking
                 fr_row <= 6'd0; fr_tgl <= ~fr_tgl;
-            end else if (in_area_y && dy[3:0] == 4'd0 && row + 6'd1 < ROWS) begin
+            end else if (in_area_y && row_first && row + 6'd1 < ROWS) begin
                 fr_row <= row + 6'd1; fr_tgl <= ~fr_tgl;
             end
         end
@@ -150,8 +222,8 @@ module cga_text (
     always @(posedge pclk) begin
         a_cell <= s_start + rowoff + {7'b0, col};
         a_lb   <= {row[0], col};
-        a_xb   <= dx[2:0];
-        a_yl   <= dy[3:0];
+        a_xb   <= xb;
+        a_yl   <= yl;
         a_in   <= in_area && s_ctl[1];
         a_hs   <= t_hs;
         a_vs   <= t_vs;

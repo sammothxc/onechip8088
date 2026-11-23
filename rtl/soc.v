@@ -250,7 +250,8 @@ module soc #(
     //   2C3  bit 0 boot ROM overlay (power-up 1; writing 0 hands FFC00-FFFFF back to SDRAM and
     //        write-protects C0000-FFFFF);  read: bit 0 overlay
     //   2C5  read: the DIP switches (bit 0 = SW1; ON = 1). SW1: turbo (planned); SW2: 128x48
-    //        text at boot (fw/sdrom.asm); SW3 is the LCD scaler's scanline switch, not ours.
+    //        text at boot (fw/sdrom.asm); SW3 is the LCD scaler's scanline switch, not ours;
+    //        SW4 (read by the display directly): 80x25 stretched to 960x750.
     reg [7:0] dip_s0, dip_s;
     always @(posedge clk) begin dip_s0 <= dip; dip_s <= dip_s0; end
     wire dev_data = (dev_a == 4'd0) || (dev_a == 4'd4);
@@ -549,6 +550,7 @@ module soc #(
         .prst          (prst),
         .reg_start     (vid_start),
         .reg_wide      (vid_wide),
+        .reg_stretch   (dip_s[3]),              // DIP SW4: 80x25 stretched to 960x750
         .reg_cursor    (cpu_run ? crt_cursor : v_cursor),
         .reg_cur_start (cpu_run ? {crt_cs[5], crt_cs[3:0]} : {v_cs[5], v_cs[3:0]}),
         .reg_cur_end   (cpu_run ? crt_ce : v_ce),
