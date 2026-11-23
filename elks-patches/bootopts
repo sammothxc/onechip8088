@@ -2,7 +2,9 @@
 dmesg=1
 hma=kernel
 sync=15
-## No umb=: C0000-FFFFF is ROM space on onechip8088 (SD disk ROM at C8000, BIOS at FC000).
+## Upper memory: RAM around the disk ROM (C8000-C87FF) and the BIOS (FC000-FFFFF): 238 KB.
+## (segment:paragraphs; ELKS takes at most 3)
+umb=0xC000:0x800,0xC880:0x2780,0xF000:0xC00
 ## Networking: the NE2000-compatible card at 300h, IRQ 3. Its frames go over the link to the
 ## ESP, which routes (NAT) to Wi-Fi: this machine is 10.0.2.15, the ESP 10.0.2.2. From the LAN,
 ## telnet/ssh onechip-esp.local reach this machine (the ESP forwards ports 23 and 22).

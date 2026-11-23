@@ -370,6 +370,16 @@ keyboard.**
   position). Confirmed on hardware.
 - Next: SW1 = turbo.
 
+**Memory 2026-11-23: 736 KB conventional + 238 KB upper memory.** The BIOS is built with
+MAX_RAM_SIZE 736 (RAM runs to the CGA text at B8000). Only the disk ROM (C8000-C87FF) and the BIOS
+(FC000-FFFFF) are write-protected now; the rest of C0000-FBFFF is RAM, given to ELKS as
+`umb=0xC000:0x800,0xC880:0x2780,0xF000:0xC00` (its limit is 3). The boot ROM clears the first
+word of every 2 KB from C0000 to F3FFF so the BIOS option ROM scan never finds stale 55AAh.
+ELKS: 735K ram, "565+9+238K free"; meminfo shows 815 KB total, with buffers, init, telnetd,
+ktcp and ftpd in upper memory. (Before: 639K, 478K free.)
+- Beyond 1 MB (the board has 32 MB): an INT 15h block-move device plus a small ELKS change could
+  give ELKS's XMS buffers and RAM disk ~31 MB; not done.
+
 **Networking 2026-11-23: NE2000 + ESP NAT, no host.** ELKS's stock ne2k driver runs a
 DP8390-compatible card in the FPGA (`rtl/net/ne2k.v`: 300h, IRQ 3, 16-bit as in QEMU; card memory
 in SDRAM at 110000h). Its frames are link channel 2; the ESP (firmware 0.2.x) ends that at an lwIP

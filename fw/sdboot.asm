@@ -51,6 +51,14 @@ start:
         mov     si, msg_hello
         call    puts
 
+        ; upper memory is RAM now: no stale 55AAh for the BIOS's option ROM scan (C0000-F3FFF)
+        mov     ax, 0C000h
+.clr:   mov     es, ax
+        mov     word [es:0], 0
+        add     ax, 80h                 ; every 2 KB
+        cmp     ax, 0F400h
+        jb      .clr
+
         call    sd_init
         jc      fail_card
         mov     si, msg_sdsc

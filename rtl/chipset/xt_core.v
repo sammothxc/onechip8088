@@ -4,8 +4,9 @@
 //
 // Memory map (CPU physical addresses):
 //   B8000-BFFFF  text video memory: ordinary SDRAM (the display fetches rows from it)
-//   everything else  SDRAM (space 0) at the same address. C0000-FFFFF is write-protected so
-//                    the BIOS and option ROM copies the host loads there behave as ROM
+//   everything else  SDRAM (space 0) at the same address. The disk ROM (C8000-C87FF) and the
+//                    BIOS (FC000-FFFFF) are write-protected so they behave as ROM; the rest of
+//                    C0000-FBFFF is RAM (upper memory blocks)
 //   with boot_overlay set: reads of FFC00-FFFFF come from the 1 KB boot ROM (space 4), and
 //                    C0000-FFFFF is writable, so the SD loader can put the BIOS in place
 // I/O map:
@@ -256,7 +257,10 @@ module xt_core (
                       sel_net  ? net_dout : 8'hFF;
 
     // ---------------------------------------------------------------- bus cycle sequencing
-    wire       is_rom  = (bus_addr[19:18] == 2'b11);             // C0000-FFFFF
+    // ROM: the SD/link disk ROM (C8000-C87FF) and the BIOS (FC000-FFFFF). The rest of C0000-FBFFF
+    // is ordinary RAM: upper memory blocks for ELKS (umb=).
+    wire       is_rom  = (bus_addr[19:11] == 9'h190) ||             // C8000-C87FF
+                         (bus_addr[19:14] == 6'h3F);                // FC000-FFFFF
     wire       is_boot = boot_overlay && (bus_addr[19:10] == 10'h3FF);   // FFC00-FFFFF
 
     always @(posedge clk) begin
