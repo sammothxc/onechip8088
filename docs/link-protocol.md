@@ -68,6 +68,7 @@ Board registers (space 3, byte offsets):
 | 1 | LED mode: 0 status (default), 1 POST code, 2 LED value |
 | 2 | DIP switches, read-only. A switch that is ON (up) reads 1. Bit 0 = physical SW1 (PIN_53) |
 | 3 | POST code. The CPU will write it through port 80h; the host can write it for now |
+| 6–7 | COM1 receive: bytes the host may send now (read-only; host→COM1 goes through a 512-byte FIFO, and frames that arrive while it's full are lost) |
 | 4 | Keyboard bytes waiting in the 16-byte FIFO (read-only) |
 | 5 | Keyboard bytes dropped because the FIFO was full (any write clears it) |
 | 0x100+ | Even offsets pop one keyboard byte (raw scan code set 2); the odd byte after each is 1 if that pop was valid. A READ of 2N bytes pops N |

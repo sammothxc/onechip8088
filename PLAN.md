@@ -370,6 +370,21 @@ keyboard.**
   position). Confirmed on hardware.
 - Next: SW1 = turbo.
 
+**Networking 2026-11-22: ELKS on the internet over SLIP.** `ocb.py serve|boot|sdboot --slirp` hands
+COM1 to slirp (Debian `slirp`, user space, no root): ELKS 10.0.2.15, host 10.0.2.2, DNS 10.0.2.3,
+the same as under QEMU; `elks-patches/bootopts` starts SLIP at boot (`net=slip`). Host ports
+2323/2222 forward to ELKS telnet/SSH (`--redir`). Telnet login, ping (~120 ms), DNS and urlget work.
+- COM1 host->ELKS has flow control now: a 512-byte FIFO, whose free count (board register 3) the
+  serve loop reads in its existing poll. Before, a full UART stalled the bridge and lost frames.
+- Host bug fixed: ocb.py dropped COM1 frames shorter than 6 bytes, i.e. everything ELKS sends
+  (its polled transmit gives one byte per frame). COM1 output had never been seen before.
+- slirp passes forwarded connections from 127.x; ELKS's ktcp treats 127/8 as loopback and its
+  replies never leave. ocb.py's SlipNat rewrites them to 10.0.2.2 and back, per connection.
+- Old slirp's forwards listen on all interfaces (no bind option): ocb.py warns. Set a root
+  password on ELKS or firewall the ports.
+- Next: batch COM1 output into fuller link frames (one byte per frame caps throughput; urlget of
+  ~600 bytes takes ~8 s); dropbear86 in the image.
+
 **M4 met 2026-11-22: power-on to an ELKS login from the SD card, with no host involved.**
 - At power-up the CPU starts by itself in a 1 KB boot ROM (`fw/sdboot.asm`, built into the
   bitstream, overlaid on FFC00-FFFFF). It initializes the card, reads the header at LBA 1, loads

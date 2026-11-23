@@ -131,7 +131,7 @@ class Bridge:
                 b = self.rx.pop(0)
                 if b == END:
                     f, self.frame, self.esc = bytes(self.frame), bytearray(), False
-                    if len(f) >= 6 and crc16(f) == 0:
+                    if len(f) >= 4 and crc16(f) == 0:   # a COM1 frame: channel, 1+ bytes, CRC
                         yield f[:-2]
                 elif b == ESC:
                     self.esc = True
@@ -490,13 +490,124 @@ def boot(br, a):
     serve(br, a, disk, disk_size)
 
 
+class SlipNat:
+    """Classic slirp hands port-forwarded connections to ELKS with their real source address,
+    127.x for local clients. ELKS's ktcp treats any 127.x address as its own loopback, so
+    its replies never leave. This rewrites those sources to 10.0.2.2 (the host, as ELKS sees it)
+    on the way in, and back on the way out, per connection, as QEMU's libslirp does."""
+    END, ESC, ESC_END, ESC_ESC = 0xC0, 0xDB, 0xDC, 0xDD
+    HOST = bytes([10, 0, 2, 2])
+
+    def __init__(self):
+        self.conns = {}                         # (proto, client port) -> original 127.x source
+        self.buf = {True: bytearray(), False: bytearray()}
+
+    @staticmethod
+    def _sum(data):
+        if len(data) & 1:
+            data += b"\0"
+        t = sum(struct.unpack(f"!{len(data) // 2}H", data))
+        while t >> 16:
+            t = (t & 0xFFFF) + (t >> 16)
+        return t
+
+    def _fix(self, p):
+        p[10:12] = b"\0\0"
+        ihl = (p[0] & 15) * 4
+        p[10:12] = struct.pack("!H", ~self._sum(bytes(p[:ihl])) & 0xFFFF)
+        proto = p[9]
+        if proto in (6, 17) and len(p) >= ihl + 8:
+            off = ihl + (16 if proto == 6 else 6)
+            if proto == 17 and p[off:off + 2] == b"\0\0":
+                return                          # UDP without a checksum
+            p[off:off + 2] = b"\0\0"
+            seg = bytes(p[ihl:])
+            pseudo = bytes(p[12:20]) + struct.pack("!BBH", 0, proto, len(seg))
+            c = ~self._sum(pseudo + seg) & 0xFFFF
+            p[off:off + 2] = struct.pack("!H", c if c or proto == 6 else 0xFFFF)
+
+    def _rewrite(self, p, inbound):
+        if len(p) < 20 or p[0] >> 4 != 4:
+            return p
+        p = bytearray(p)
+        ihl, proto = (p[0] & 15) * 4, p[9]
+        ports = p[ihl:ihl + 4] if proto in (6, 17) and len(p) >= ihl + 4 else None
+        if inbound and p[12] == 127 and ports:
+            self.conns[(proto, bytes(ports[0:2]))] = bytes(p[12:16])
+            p[12:16] = self.HOST
+            self._fix(p)
+        elif not inbound and p[16:20] == self.HOST and ports and (proto, bytes(ports[2:4])) in self.conns:
+            p[16:20] = self.conns[(proto, bytes(ports[2:4]))]
+            self._fix(p)
+        return p
+
+    def feed(self, data, inbound):
+        """SLIP bytes in one direction -> SLIP bytes to pass on (whole packets only)."""
+        out, b = bytearray(), self.buf[inbound]
+        for c in data:
+            if c != self.END:
+                b.append(c)
+                continue
+            if b:
+                raw = self._unslip(bytes(b))
+                pkt = self._rewrite(raw, inbound)
+                out += bytes([self.END]) + bytes(pkt).replace(bytes([self.ESC]), bytes([self.ESC, self.ESC_ESC])) \
+                    .replace(bytes([self.END]), bytes([self.ESC, self.ESC_END])) + bytes([self.END])
+                b.clear()
+        return bytes(out)
+
+    def _unslip(self, b):
+        out, esc = bytearray(), False
+        for c in b:
+            if esc:
+                out.append({self.ESC_END: self.END, self.ESC_ESC: self.ESC}.get(c, c)); esc = False
+            elif c == self.ESC:
+                esc = True
+            else:
+                out.append(c)
+        return bytes(out)
+
+
+def start_slirp(a):
+    """slirp (user-space TCP/IP + NAT, no root) on a pty: COM1 carries SLIP to it. ELKS is
+    10.0.2.15, the gateway (this host) 10.0.2.2, DNS 10.0.2.3. Host ports forward in."""
+    import pty, subprocess, tty
+    master, slave = pty.openpty()
+    tty.setraw(slave)
+    cmd = ["slirp"] + [f"redir {h} {g}" for h, g in a.redir]
+    proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    os.close(slave)
+    fwd = ", ".join(f"port {h} -> ELKS :{g}" for h, g in a.redir) or "nothing"
+    print(f"slirp started (pid {proc.pid}): COM1 is SLIP, ELKS is 10.0.2.15. Forwarding {fwd}.")
+    if a.redir:
+        print("WARNING: slirp's forwarded ports listen on ALL interfaces (it can't bind to localhost):\n"
+              "anyone on your network can reach them. Give ELKS's root a password (passwd), or\n"
+              "firewall those ports, or run with --redir none.")
+    print("Ctrl-] quits.")
+    return proc, master
+
+
 def serve(br, a, disk, disk_size):
 
     out = sys.stdout.buffer
+    slirp = start_slirp(a) if getattr(a, "slirp", False) else None
+    nat = SlipNat() if slirp else None
+    slog = open(os.environ["OCB_SLIRP_LOG"], "a") if slirp and os.environ.get("OCB_SLIRP_LOG") else None
+    def log(tag, data):
+        if slog:
+            slog.write(f"{time.monotonic():.3f} {tag} {data.hex()}\n"); slog.flush()
     def on_frame(f):
         if f[:1] == b"\x01":
-            out.write(f[1:]); out.flush()
+            if slirp:
+                log("E>", f[1:])
+                d = nat.feed(f[1:], inbound=False)
+                if d:
+                    os.write(slirp[1], d)
+            else:
+                out.write(f[1:]); out.flush()
     br.on_frame = on_frame
+    pending = bytearray()                       # bytes for COM1, sent as the FIFO has room
 
     import select, termios, tty
     fd = sys.stdin.fileno()
@@ -511,7 +622,13 @@ def serve(br, a, disk, disk_size):
             if t_screen and time.monotonic() >= t_screen:
                 t_screen += a.screen_every
                 print_screen(br, f"t={time.monotonic() - t0:.0f}s, {reqs} disk requests, POST {br.read(BOARD + 3, 1)[0]:02x}")
-            r = br.read(LD_REG, 12)
+            rr = br.read(BOARD + 6, 22)                 # COM1 free (word 3), link disk (8-13)
+            com_free, r = rr[0] | rr[1] << 8, rr[10:22]
+            if pending and com_free:
+                n = min(com_free, len(pending))
+                br.com_send(bytes(pending[:n]))
+                log(f"S{n}/{com_free}", bytes(pending[:min(n, 8)]))
+                del pending[:n]
             if r[0] & 1:
                 cmd, lba = r[1], struct.unpack("<I", r[2:6])[0]
                 count, addr = r[6], (r[8] | r[9] << 8 | (r[10] & 0x0F) << 16)
@@ -530,11 +647,22 @@ def serve(br, a, disk, disk_size):
                 keys = os.read(fd, 64)
                 if b"\x1d" in keys:                   # Ctrl-]
                     break
-                br.com_send(keys.replace(b"\n", b"\r"))
-            br.poll(0.01)
+                if not slirp:
+                    pending += keys.replace(b"\n", b"\r")
+            if slirp:
+                if slirp[0].poll() is not None:
+                    print("\r\nslirp exited", end="\r\n")
+                    break
+                while len(pending) < 4096 and select.select([slirp[1]], [], [], 0)[0]:
+                    d = os.read(slirp[1], 4096)
+                    log("H>", d)
+                    pending += nat.feed(d, inbound=True)
+            br.poll(0.002 if pending else 0.01)
     finally:
         if old:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        if slirp:
+            slirp[0].terminate()
         print(f"\n[{reqs} disk requests served; the 8088 keeps running]")
 
 
@@ -577,6 +705,9 @@ def main():
     p = sub.add_parser("cpu"); p.add_argument("action", choices=["stop", "run", "where"])
     here = os.path.dirname(os.path.abspath(__file__))
     p = sub.add_parser("boot")
+    p.add_argument("--slirp", action="store_true", help="COM1 is SLIP to slirp: networking for ELKS")
+    p.add_argument("--redir", type=lambda v: None if v == "none" else tuple(int(x) for x in v.split(":")), action="append",
+                   default=None, metavar="HOST:ELKS", help="forward a host port in (default 2323:23, 2222:22; none: no forwards)")
     p.add_argument("--disk", default=os.path.expanduser(
         "~/.cache/onechip8088/elks/v0.9.2/hd32mbr-minix.img"))
     p.add_argument("--bios", default=os.path.join(here, "../fw/build/bios.bin"))
@@ -586,6 +717,9 @@ def main():
     p.add_argument("--seconds", type=float, default=0, help="stop serving after this long")
     p.add_argument("--screen-every", type=float, default=0, help="print the text screen every N s")
     p = sub.add_parser("serve")
+    p.add_argument("--slirp", action="store_true", help="COM1 is SLIP to slirp: networking for ELKS")
+    p.add_argument("--redir", type=lambda v: None if v == "none" else tuple(int(x) for x in v.split(":")), action="append",
+                   default=None, metavar="HOST:ELKS", help="forward a host port in (default 2323:23, 2222:22; none: no forwards)")
     p.add_argument("--disk", default=os.path.expanduser(
         "~/.cache/onechip8088/elks/v0.9.2/hd32mbr-minix.img"))
     p.add_argument("--baud", type=int, default=0)
@@ -600,6 +734,9 @@ def main():
                                   "non-empty in it or in the new image (undoes what ran since)")
     p.add_argument("--baud", type=int, default=0)
     p = sub.add_parser("sdboot")
+    p.add_argument("--slirp", action="store_true", help="COM1 is SLIP to slirp: networking for ELKS")
+    p.add_argument("--redir", type=lambda v: None if v == "none" else tuple(int(x) for x in v.split(":")), action="append",
+                   default=None, metavar="HOST:ELKS", help="forward a host port in (default 2323:23, 2222:22; none: no forwards)")
     p.add_argument("--reset-only", action="store_true", help="reset into the boot ROM and exit")
     p.add_argument("--disk", default=os.path.expanduser(
         "~/.cache/onechip8088/elks/v0.9.2/hd32mbr-minix.img"), help=argparse.SUPPRESS)
@@ -822,6 +959,9 @@ def main():
         else:
             br.write(BOARD + 8, bytes([0x03 if a.action == "run" else 0x02]))
     elif a.cmd in ("boot", "serve", "sdboot"):
+        if a.redir is None:
+            a.redir = [(2323, 23), (2222, 22)]
+        a.redir = [r for r in a.redir if r]
         boot(br, a)
     elif a.cmd == "baud":
         esp = Esp(br.ip, os.environ.get("ONECHIP_OTA_PASS"))

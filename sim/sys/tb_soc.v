@@ -99,6 +99,44 @@ module tb_soc;
             for (i = 0; i < 16384; i = i + 1) poke(20'hFC000 + i, bios[i]);
             for (i = 0; i < 2048; i = i + 1)  poke(20'hC8000 + i, rom[i]);
         end
+        // +comtest: instead of the BIOS, a program that writes "COM1 OK" to 3F8h and halts
+        if ($test$plusargs("comtest")) begin
+                poke(20'h00500 + 0, 8'hBA);
+                poke(20'h00500 + 1, 8'hF8);
+                poke(20'h00500 + 2, 8'h03);
+                poke(20'h00500 + 3, 8'hB0);
+                poke(20'h00500 + 4, 8'h43);
+                poke(20'h00500 + 5, 8'hEE);
+                poke(20'h00500 + 6, 8'hB0);
+                poke(20'h00500 + 7, 8'h4F);
+                poke(20'h00500 + 8, 8'hEE);
+                poke(20'h00500 + 9, 8'hB0);
+                poke(20'h00500 + 10, 8'h4D);
+                poke(20'h00500 + 11, 8'hEE);
+                poke(20'h00500 + 12, 8'hB0);
+                poke(20'h00500 + 13, 8'h31);
+                poke(20'h00500 + 14, 8'hEE);
+                poke(20'h00500 + 15, 8'hB0);
+                poke(20'h00500 + 16, 8'h20);
+                poke(20'h00500 + 17, 8'hEE);
+                poke(20'h00500 + 18, 8'hB0);
+                poke(20'h00500 + 19, 8'h4F);
+                poke(20'h00500 + 20, 8'hEE);
+                poke(20'h00500 + 21, 8'hB0);
+                poke(20'h00500 + 22, 8'h4B);
+                poke(20'h00500 + 23, 8'hEE);
+                poke(20'h00500 + 24, 8'hB0);
+                poke(20'h00500 + 25, 8'h0D);
+                poke(20'h00500 + 26, 8'hEE);
+                poke(20'h00500 + 27, 8'hB0);
+                poke(20'h00500 + 28, 8'h0A);
+                poke(20'h00500 + 29, 8'hEE);
+                poke(20'h00500 + 30, 8'hF4);
+                poke(20'h00500 + 31, 8'hEB);
+                poke(20'h00500 + 32, 8'hFD);
+                poke(20'hFFFF0, 8'hEA); poke(20'hFFFF1, 8'h00); poke(20'hFFFF2, 8'h05);
+                poke(20'hFFFF3, 8'h00); poke(20'hFFFF4, 8'h00);
+        end
     end
 
     // ---------------------------------------------------------------- link: host side
@@ -457,7 +495,8 @@ module tb_soc;
         else begin
             $display("[%0d ms] SDRAM ready; holding the CPU, then releasing it over the link", now_ms(0));
             board_write(8'h08, 8'h02);          // hold (turbo, overlay off)
-            board_write(8'h08, 8'h03);          // run
+            repeat (20000) @(posedge clk);      // board_write doesn't wait for the reply: a
+            board_write(8'h08, 8'h03);          // frame arriving while the bridge is busy is lost
             $display("[%0d ms] CPU running from the BIOS", now_ms(0));
         end
         wait (cyc >= ms * 42955);

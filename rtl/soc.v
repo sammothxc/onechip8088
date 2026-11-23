@@ -156,6 +156,42 @@ module soc #(
     wire       crx_valid;
     wire [7:0] crx_data;
 
+    // host -> COM1: a 512-byte FIFO (one M4K) between the bridge and the UART's own 16 bytes, so
+    // the bridge never stalls on a full UART (a stalled bridge drops the next link frame). The
+    // host sends at most com_free bytes (board register 3) at a time: real flow control, which
+    // SLIP needs.
+    (* ramstyle = "M4K" *) reg [7:0] cq [0:511];
+    reg  [8:0] cq_w, cq_r;
+    reg  [9:0] cq_n;
+    reg  [7:0] cq_q, cq_o;
+    reg        cq_pend, cq_full;
+    wire       u_rx_ready;
+    wire       u_take   = cq_full && u_rx_ready;           // the UART takes cq_o this cycle
+    wire       cq_rd    = !cq_full && !cq_pend && cq_n != 10'd0;
+    assign     com_rx_ready = (cq_n < 10'd508);              // to the bridge (sampled a cycle early)
+    wire [9:0] com_free = (cq_n < 10'd500) ? 10'd500 - cq_n : 10'd0;
+    always @(posedge clk) begin
+        if (rst) begin
+            cq_w <= 9'd0; cq_r <= 9'd0; cq_n <= 10'd0; cq_pend <= 1'b0; cq_full <= 1'b0;
+        end else begin
+            if (crx_valid) begin
+                cq[cq_w] <= crx_data;
+                cq_w     <= cq_w + 9'd1;
+            end
+            cq_pend <= cq_rd;
+            if (cq_rd) begin
+                cq_q <= cq[cq_r];
+                cq_r <= cq_r + 9'd1;
+            end
+            if (cq_pend) begin
+                cq_o    <= cq_q;
+                cq_full <= 1'b1;
+            end else if (u_take)
+                cq_full <= 1'b0;
+            cq_n <= cq_n + (crx_valid ? 10'd1 : 10'd0) - (cq_rd ? 10'd1 : 10'd0);
+        end
+    end
+
     (* ramstyle = "logic" *) reg [7:0] ctxq [0:15] /* synthesis ramstyle = "logic" */;
     reg [3:0] ctx_w, ctx_r;
     reg [4:0] ctx_n;
@@ -285,7 +321,7 @@ module soc #(
         .m_wdata (c_mwdata), .m_be (c_mbe), .m_ack (c_mack), .m_rdata (mrdata),
         .kb_valid (x1_valid), .kb_code (x1_data), .kb_ready (x1_ready), .spk (spk),
         .com_tx_valid (com_tx_valid), .com_tx_data (com_tx_data), .com_tx_ready (ctx_n != 5'd16),
-        .com_rx_valid (crx_valid), .com_rx_data (crx_data), .com_rx_ready (com_rx_ready),
+        .com_rx_valid (u_take), .com_rx_data (cq_o), .com_rx_ready (u_rx_ready),
         .crt_start (crt_start), .crt_cursor (crt_cursor), .crt_wide (crt_wide), .crt_cur_start (crt_cs),
         .crt_cur_end (crt_ce), .crt_ctl (crt_ctl), .vid_vblank (vbl_s[1]), .vid_blank (blk_s[1]),
         .ld_req (ld_req), .ld_cmd (ld_cmd), .ld_lba (ld_lba), .ld_count (ld_count),
@@ -376,7 +412,7 @@ module soc #(
     wire [7:0] post = cpu_run ? xt_post : post_host;
 
     // Board registers (space 3), word index maddr[7:0] (byte offset = 2 x word):
-    //   0: LED value, LED mode   1: DIP (r), POST   2: kbd waiting, kbd dropped
+    //   0: LED value, LED mode   1: DIP (r), POST   2: kbd waiting, kbd dropped   3: COM1 RX free (r)
     //   4: CPU control (bit 0 run, bit 1 turbo, bit 2 boot ROM overlay), cc_div
     //   8: link disk: status (r: bit 0 request; w: bit 0 done, bit 1 error), command
     //   9-10: LBA   11: count   12-13: buffer address (20 bits)
@@ -390,6 +426,7 @@ module soc #(
             4'd0:  b_rd = {6'd0, led_mode, led_val};
             4'd1:  b_rd = {post, dip_s};
             4'd2:  b_rd = {kb_drops, 3'd0, kb_n};
+            4'd3:  b_rd = {6'd0, com_free};            // COM1: bytes the host may send now
             4'd4:  b_rd = {cpu_ccdiv, 5'd0, boot_overlay, cpu_turbo, cpu_run};
             4'd8:  b_rd = {ld_cmd, 7'd0, ld_req};
             4'd9:  b_rd = ld_lba[15:0];
