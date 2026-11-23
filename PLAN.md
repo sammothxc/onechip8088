@@ -370,6 +370,28 @@ keyboard.**
   position). Confirmed on hardware.
 - Next: SW1 = turbo.
 
+**Networking 2026-11-23: NE2000 + ESP NAT, no host.** ELKS's stock ne2k driver runs a
+DP8390-compatible card in the FPGA (`rtl/net/ne2k.v`: 300h, IRQ 3, 16-bit as in QEMU; card memory
+in SDRAM at 110000h). Its frames are link channel 2; the ESP (firmware 0.2.x) ends that at an lwIP
+interface, 10.0.2.2/24, NATed (lwIP NAPT) out through the Wi-Fi station, and forwards TCP 22/23
+on onechip-esp.local to ELKS (10.0.2.15). `telnet onechip-esp.local`, ping, DNS and urlget work:
+~70 ms pings to 1.1.1.1, a 64 KB download at ~6 KB/s (SLIP: ~75 B/s).
+- Receive is cut-through: link_rx's decoded byte stream (dec_*, fend) goes straight into the ring;
+  the CRC decides at the end whether the header and CURR are committed. 1.5 KB frames need neither
+  the 512-byte frame buffer nor the bridge. The bridge sends the card's frames (B_ETX).
+- The link now powers up at 2.045 Mbaud (soc LINK_DIV), the ESP's rate: no host step needed.
+- Bugs found on the way: the PC reset dropped the card's queue mid-frame and hung the bridge (the
+  card now always ends a started frame; its memory port finishes in-flight accesses); ESP frames
+  from the card had no 802.11 headroom and the SDK wrote before the buffer (exception 29), fixed
+  with PBUF_RAW_TX; ESP heap trimmed to ~28 KB free. ESP safe mode (no router after a crash)
+  kept OTA working through both crashes.
+- `sim/net/tb_ne2k.v` replays ELKS's driver sequences, incl. a reset mid-transmit.
+- `ept list` works on the OneChipBook (fetches ept-repo.com over the NIC). The ept baked into images
+  was broken: the build wrapper forced -L to the top-level elkslibc, so -mregparmcall builds linked
+  the stack-argument libc and every libc call read garbage (no output, rc 1). tools/elks-cc picks
+  the libc variant matching the flags; mkelks.sh builds ept from a copy of ~/ept's sources with it.
+- Next: throughput (6 KB/s is far below the link's ~200 KB/s); dropbear86 in the image.
+
 **Networking 2026-11-22: ELKS on the internet over SLIP.** `ocb.py serve|boot|sdboot --slirp` hands
 COM1 to slirp (Debian `slirp`, user space, no root): ELKS 10.0.2.15, host 10.0.2.2, DNS 10.0.2.3,
 the same as under QEMU; `elks-patches/bootopts` starts SLIP at boot (`net=slip`). Host ports

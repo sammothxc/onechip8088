@@ -1,0 +1,9 @@
+#!/bin/sh
+# tools/elks-cc: ia16-elf-gcc against an ELKS tree (ELKS_TREE)'s own libc, in the variant (multilib) that matches the
+# flags: without this, -mregparmcall/-mrtd/-mcmodel=medium link the plain small-model libc and
+# every libc call gets its arguments from the wrong place.
+T=${ELKS_TREE:?}
+D=$T/cross/ia16-elf/lib/elkslibc
+case " $* " in *" -mcmodel=medium "*) D=$D/medium ;; esac
+case " $* " in *" -mregparmcall "*) D=$D/regparmcall ;; *" -mrtd "*) D=$D/rtd ;; esac
+exec /usr/bin/ia16-elf-gcc -I$T/libc/include -I$T/elks/include -I$T/include -B$D/ -L$D "$@"

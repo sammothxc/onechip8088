@@ -12,7 +12,7 @@
 //   20-21 PIC   40-43 PIT   60-63 PPI (keyboard, speaker, switches)   80 POST code
 //   A0 NMI mask (stored only)   3D0-3D7 CRTC index/data (even/odd)   3D8 mode   3D9 colour
 //   3DA status   3F8-3FF COM1   2B0-2BF link-disk mailbox (linkdisk.v; served through ld_*)
-//   2C0-2CF onechip devices (dev_* port)   anything else reads FF
+//   2C0-2CF onechip devices (dev_* port)   300-31F network card (net_* port)   anything else reads FF
 // (Not 300h: ELKS probes an NE2000 there, and its probe writes would fire mailbox commands.)
 //
 // IRQs: 0 PIT counter 0, 1 keyboard, 4 COM1, others from irq_ext.
@@ -76,6 +76,16 @@ module xt_core (
     input  wire [7:0]  dev_dout,
     input  wire        dev_wait,        // hold the current dev_* I/O cycle (no ack, no strobes)
 
+    // network card window, 300h-31Fh (NE2000)
+    output wire        net_cs,          // an I/O cycle there is pending
+    output wire        net_we,
+    output wire [4:0]  net_a,
+    output wire        net_wr,
+    output wire        net_rd,
+    output wire [7:0]  net_din,
+    input  wire [7:0]  net_dout,
+    input  wire        net_wait,
+
     input  wire [7:2]  irq_ext,         // IRQ2,3,5,6,7 (bit 4 unused: COM1 is internal)
     output reg  [7:0]  post,
     output wire        cpu_halted_dbg,
@@ -126,10 +136,11 @@ module xt_core (
     wire sel_com  = (ioa[15:3] == 13'h007F);           // 3F8-3FF
     wire sel_ld   = (ioa[15:4] == 12'h02B);
     wire sel_dev  = (ioa[15:4] == 12'h02C);
+    wire sel_net  = (ioa[15:5] == 11'h018);           // 300-31F
 
     localparam X_IDLE = 2'd0, X_IO = 2'd1, X_MEM = 2'd2;
     reg  [1:0] xs;
-    wire stall = bus_io && sel_dev && dev_wait;
+    wire stall = bus_io && ((sel_dev && dev_wait) || (sel_net && net_wait));
     wire go    = bus_req && !ack_r && xs == X_IDLE && !stall;
     wire io_wr = go && bus_io && bus_we;
     wire io_rd = go && bus_io && !bus_we;
@@ -180,6 +191,12 @@ module xt_core (
     assign dev_wr  = io_wr && sel_dev;
     assign dev_rd  = io_rd && sel_dev;
     assign dev_din = bus_wdata;
+    assign net_cs  = sel_net && bus_io && bus_req;
+    assign net_we  = bus_we;
+    assign net_a   = ioa[4:0];
+    assign net_wr  = io_wr && sel_net;
+    assign net_rd  = io_rd && sel_net;
+    assign net_din = bus_wdata;
 
     // ---- CGA: 6845 subset (R1 and R6: R1 > 80 selects the 128x48 layout; R10-R15) plus mode,
     // colour and status
@@ -235,7 +252,8 @@ module xt_core (
                       sel_stat ? {4'hF, vid_vblank, 2'b00, vid_blank} :
                       sel_com  ? com_dout :
                       sel_ld   ? ld_dout :
-                      sel_dev  ? dev_dout : 8'hFF;
+                      sel_dev  ? dev_dout :
+                      sel_net  ? net_dout : 8'hFF;
 
     // ---------------------------------------------------------------- bus cycle sequencing
     wire       is_rom  = (bus_addr[19:18] == 2'b11);             // C0000-FFFFF

@@ -38,6 +38,9 @@ Status: 0 ok, 1 bad opcode, 2 bad length, 3 bad argument, 4 SDRAM not ready, 5 t
 
 ## Address spaces
 
+Channels: 0 the debug bridge, 1 COM1, 2 Ethernet frames between the FPGA's NE2000 and the ESP
+(which ends them: the host never sees channel 2). The link runs at 2.045 Mbaud from power-up.
+
 READ and WRITE addresses are `{space (1 byte), offset (3 bytes)}`:
 
 | Space | Contents |

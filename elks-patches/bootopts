@@ -3,13 +3,18 @@ dmesg=1
 hma=kernel
 sync=15
 ## No umb=: C0000-FFFFF is ROM space on onechip8088 (SD disk ROM at C8000, BIOS at FC000).
-## Networking: SLIP on COM1, to slirp on the host (host/ocb.py serve --slirp).
-## slirp's addresses: this machine 10.0.2.15, the host 10.0.2.2, DNS 10.0.2.3.
+## Networking: the NE2000-compatible card at 300h, IRQ 3. Its frames go over the link to the
+## ESP, which routes (NAT) to Wi-Fi: this machine is 10.0.2.15, the ESP 10.0.2.2. From the LAN,
+## telnet/ssh onechip-esp.local reach this machine (the ESP forwards ports 23 and 22).
+## (Host-side SLIP instead: net=slip and host/ocb.py serve --slirp, DNSIP=10.0.2.3.)
+ne0=3,0x300
 LOCALIP=10.0.2.15
 GATEWAY=10.0.2.2
 NETMASK=255.255.255.0
-DNSIP=10.0.2.3
-net=slip
+DNSIP=1.1.1.1
+net=ne0
+## The XT-CF disk probe also uses 300h: keep it off the network card.
+disable=cfa
 #FTRACE=1
 #strace
 #kstack

@@ -86,7 +86,7 @@ vxt: build/vxt/vxt build/bios.hex build/linkdisk.hex build/disk.img
 SOC_SRC := sys/tb_soc.v sys_pll_sim.v sdram_model.v sdcard_model.v $(RTL)/soc.v $(RTL)/uart_rx.v $(RTL)/uart_tx.v \
            $(RTL)/crc16.v $(RTL)/link_rx.v $(RTL)/link_tx.v $(RTL)/bridge.v $(RTL)/sdram.v \
            $(RTL)/spi_master.v $(RTL)/ps2_rx.v $(RTL)/kbd_xlat.v $(RTL)/video/timing.v \
-           $(RTL)/video/cga_text.v $(RTL)/chipset/xt_core.v \
+           $(RTL)/video/cga_text.v $(RTL)/net/ne2k.v $(RTL)/chipset/xt_core.v \
            $(RTL)/chipset/pic8259.v $(RTL)/chipset/pit8253.v $(RTL)/chipset/ppi_xt.v \
            $(RTL)/chipset/uart8250.v $(RTL)/chipset/linkdisk.v $(CPU_SRC)
 build/vsoc/vsoc: $(SOC_SRC) | build

@@ -67,7 +67,7 @@ static const uint16_t BRIDGE_PORT    = 2323;
 static const uint32_t DEFAULT_BAUD   = 115200;
 static const uint32_t MIN_BAUD       = 9600;
 static const uint32_t MAX_BAUD       = 3000000;
-static const size_t   UART_RX_BUF    = 8192;
+static const size_t   UART_RX_BUF    = 4096;   // 20 ms at 2 Mbaud
 static const uint8_t  LED_PIN        = 2;      // ESP-01S blue LED, active-low
 static const uint32_t STA_TIMEOUT_MS = 30000;  // then also start the fallback AP
 
@@ -75,7 +75,7 @@ static const uint32_t STA_TIMEOUT_MS = 30000;  // then also start the fallback A
 static const uint8_t  CH_ETH         = 2;
 static const size_t   ETH_MAX        = 1514;   // Ethernet frame without FCS
 static const size_t   TXQ_FRAMES     = 4;      // our frames waiting for the UART
-static const uint16_t NAPT_MAX       = 256;
+static const uint16_t NAPT_MAX       = 128;
 static const uint8_t  PORTMAP_MAX    = 4;
 static const IPAddress NET_IP(10, 0, 2, 2), NET_MASK(255, 255, 255, 0), PC_IP(10, 0, 2, 15);
 
@@ -151,33 +151,51 @@ static uint16_t crc16(const uint8_t *d, size_t n, uint16_t crc = 0xFFFF) {
     return crc;
 }
 
-// Our frames for the FPGA (or, in net test mode, the host): SLIP-encoded, whole.
-struct OutFrame { uint16_t len; uint8_t data[2 * (ETH_MAX + 3) + 2]; };
+// Our frames for the FPGA (or, in net test mode, the host), kept raw and SLIP-encoded while
+// they go out: the heap is the scarce thing here (the Wi-Fi SDK fails, badly, without it).
+struct OutFrame { uint16_t n; uint16_t crc; uint8_t ch; uint8_t data[ETH_MAX]; };
 static OutFrame txq[TXQ_FRAMES];
 static uint8_t  txqHead = 0, txqCount = 0;
-static uint16_t txqSent = 0;                 // bytes of txq[txqHead] already on the UART
+static uint16_t txPos = 0;                   // in txq[txqHead]: 0 END, 1 ch, data, crc, END
+static uint8_t  txEsc = 0;                   // second byte of an escape pair still to go
 
-// Queue {channel, payload} as a link frame. Returns false (and counts a drop) if it's full.
-static bool queueFrame(uint8_t ch, const uint8_t *p, size_t n) {
-    if (txqCount == TXQ_FRAMES || n > ETH_MAX) { ethDropped++; return false; }
-    OutFrame &f = txq[(txqHead + txqCount) % TXQ_FRAMES];
-    uint8_t *o = f.data;
-    auto put = [&](uint8_t b) {
-        if (b == END)      { *o++ = ESC; *o++ = ESC_END; }
-        else if (b == ESC) { *o++ = ESC; *o++ = ESC_ESC; }
-        else               *o++ = b;
-    };
-    uint16_t crc = crc16(&ch, 1);
-    crc = crc16(p, n, crc);
-    *o++ = END;
-    put(ch);
-    for (size_t i = 0; i < n; i++) put(p[i]);
-    put(crc >> 8);
-    put(crc & 0xFF);
-    *o++ = END;
-    f.len = (uint16_t)(o - f.data);
+static uint8_t rawAt(const OutFrame &f, uint16_t pos) {
+    if (pos == 1) return f.ch;
+    if (pos < f.n + 2) return f.data[pos - 2];
+    return (pos == f.n + 2) ? (f.crc >> 8) : (f.crc & 0xFF);
+}
+
+// Encode up to `room` bytes of the head frame into out; true once the frame is complete.
+static bool encodeOut(uint8_t *out, size_t room, size_t *got) {
+    OutFrame &f = txq[txqHead];
+    size_t k = 0;
+    const uint16_t last = f.n + 4;           // the trailing END
+    while (k < room) {
+        if (txEsc) { out[k++] = txEsc; txEsc = 0; continue; }
+        if (txPos > last) break;
+        if (txPos == 0 || txPos == last) { out[k++] = END; txPos++; continue; }
+        uint8_t b = rawAt(f, txPos++);
+        if (b == END)      { out[k++] = ESC; txEsc = ESC_END; }
+        else if (b == ESC) { out[k++] = ESC; txEsc = ESC_ESC; }
+        else               out[k++] = b;
+    }
+    *got = k;
+    if (txPos > last && !txEsc) {
+        txqHead = (txqHead + 1) % TXQ_FRAMES; txqCount--; txPos = 0;
+        return true;
+    }
+    return false;
+}
+
+// A free queue slot to fill, or nullptr (counted as a drop) if the queue is full.
+static OutFrame *queueSlot() {
+    if (txqCount == TXQ_FRAMES) { ethDropped++; return nullptr; }
+    return &txq[(txqHead + txqCount) % TXQ_FRAMES];
+}
+static void queueCommit(OutFrame *f, uint8_t ch, size_t n) {
+    f->ch = ch; f->n = n;
+    f->crc = crc16(f->data, n, crc16(&ch, 1));
     txqCount++;
-    return true;
 }
 
 // A frame arriving from either side, decoded as it comes in.
@@ -205,10 +223,12 @@ static struct netif pcif;
 static bool         pcifUp = false;
 
 static err_t pcifLinkOutput(struct netif *, struct pbuf *p) {
-    static uint8_t frame[ETH_MAX];
     if (p->tot_len > ETH_MAX) { ethDropped++; return ERR_IF; }
-    pbuf_copy_partial(p, frame, p->tot_len, 0);
-    if (queueFrame(CH_ETH, frame, p->tot_len)) ethOut++;
+    OutFrame *f = queueSlot();
+    if (!f) return ERR_OK;                   // (dropped, like a busy wire)
+    pbuf_copy_partial(p, f->data, p->tot_len, 0);
+    queueCommit(f, CH_ETH, p->tot_len);
+    ethOut++;
     return ERR_OK;
 }
 
@@ -226,7 +246,10 @@ static err_t pcifInit(struct netif *n) {
 
 static void ethInput(const uint8_t *p, size_t n) {
     if (!pcifUp) return;
-    struct pbuf *b = pbuf_alloc(PBUF_RAW, n, PBUF_RAM);
+    // PBUF_RAW_TX: 36 spare bytes in front of the Ethernet header. When NAPT forwards the packet
+    // out to Wi-Fi, the SDK writes its 802.11 header there (lwip2 glue, new_linkoutput()); with
+    // no headroom it wrote before the buffer and wrecked the heap (exception 29 in memcpy).
+    struct pbuf *b = pbuf_alloc(PBUF_RAW_TX, n, PBUF_RAM);
     if (!b) { ethDropped++; return; }
     pbuf_take(b, p, n);
     if (pcif.input(b, &pcif) != ERR_OK) pbuf_free(b);
@@ -283,6 +306,7 @@ static void handleStatus() {
     s += F("  bad_crc: ");         s += ethBadCrc; s += F("  dropped: "); s += ethDropped; s += '\n';
     s += F("free_heap: ");         s += ESP.getFreeHeap(); s += '\n';
     s += F("reset_reason: ");      s += ESP.getResetReason(); s += '\n';
+    s += F("reset_info: ");        s += ESP.getResetInfo(); s += '\n';
     http.send(200, "text/plain", s);
 }
 
@@ -403,20 +427,20 @@ static int     hostDest = -1;
 static void serviceUartTx() {
     int room = Serial.availableForWrite();
     // our queued frames go first, but only between host frames
-    while (txqCount && !hostMid && room > 0) {
-        OutFrame &f = txq[txqHead];
+    while (txqCount && !hostMid) {
+        size_t got;
+        bool done;
         if (netTest) {                        // test mode: to the host, whole
-            toHost(f.data, f.len);
-            txqSent = f.len;
-        } else {
-            size_t n = min((size_t)room, (size_t)(f.len - txqSent));
-            Serial.write(f.data + txqSent, n);
-            txqSent += n; room -= n;
+            do { done = encodeOut(xfer, sizeof(xfer), &got); toHost(xfer, got); } while (!done);
+            continue;
         }
-        if (txqSent == f.len) { txqHead = (txqHead + 1) % TXQ_FRAMES; txqCount--; txqSent = 0; }
-        else return;                          // the rest next time
+        if (room <= 0) return;
+        done = encodeOut(xfer, min((size_t)room, sizeof(xfer)), &got);
+        Serial.write(xfer, got);
+        room -= got;
+        if (!done) return;                    // the rest next time
     }
-    if (txqSent) return;                      // finish our frame before host bytes
+    if (txPos || txEsc) return;               // finish our frame before host bytes
     if (!clientUp() || room <= 0) return;
     size_t n = bridgeClient.available();
     if (!n) return;

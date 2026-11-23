@@ -27,7 +27,9 @@
 `endif
 
 module soc #(
-    parameter SDRAM_INIT = 16384         // SDRAM power-up wait in clocks (simulation shortens it)
+    parameter SDRAM_INIT = 16384,        // SDRAM power-up wait in clocks (simulation shortens it)
+    parameter [15:0] LINK_DIV = 16'd21   // link UART at power-up: 42.95 MHz / 21 = 2.045 Mbaud,
+                                         // the ESP's rate (it routes the 8088's network)
 ) (
     input  wire        clk_21m,             // PIN_28
     input  wire        fnr_n,               // PIN_153, FN+R
@@ -134,8 +136,12 @@ module soc #(
     link_rx #(.AW(AW), .MIN_LEN(4)) lrx (
         .clk (clk), .rst (rst), .in_valid (rx_valid), .in_data (rx_data), .busy (busy),
         .buf_we (buf_we), .buf_waddr (buf_waddr), .buf_wdata (buf_wdata),
-        .frame_ok (frame_ok), .frame_bad (frame_bad), .frame_len (frame_len)
+        .frame_ok (frame_ok), .frame_bad (frame_bad), .frame_len (frame_len),
+        .dec_valid (dec_valid), .dec_first (dec_first), .dec_data (dec_data),
+        .fend (fend), .fend_good (fend_good)
     );
+    wire       dec_valid, dec_first, fend, fend_good;
+    wire [7:0] dec_data;
 
     reg [7:0] frame_buf [0:(1<<AW)-1];
     always @(posedge clk) begin
@@ -230,7 +236,9 @@ module soc #(
                     .sclk (sd_clk), .mosi (sd_mosi), .miso (sd_miso));
     assign sd_cs_n = ~(own_cpu ? cspi_cs : spi_cs);
 
-    bridge #(.AW(AW), .DESIGN_ID(8'd2)) br (
+    wire       eth_tx_req, eth_tx_valid, eth_tx_last, eth_tx_pop;
+    wire [7:0] eth_tx_data;
+    bridge #(.AW(AW), .DESIGN_ID(8'd2), .DIV_BOOT(LINK_DIV)) br (
         .clk (clk), .rst (rst), .frame_ok (frame_ok), .frame_len (frame_len), .busy (busy),
         // (spi_done/spi_busy are shared; the bridge only drives SPI while the CPU is held)
         .buf_raddr (buf_raddr), .buf_rdata (buf_rdata),
@@ -242,7 +250,9 @@ module soc #(
         .spi_rx (spi_rx), .spi_done (spi_done), .spi_busy (spi_busy),
         .com_tx_valid (ctx_n != 5'd0), .com_tx_data (ctxq[ctx_r]), .com_tx_n (ctx_n),
         .com_tx_pop (ctx_pop), .com_rx_valid (crx_valid), .com_rx_data (crx_data),
-        .com_rx_ready (com_rx_ready)
+        .com_rx_ready (com_rx_ready),
+        .eth_tx_req (eth_tx_req), .eth_tx_valid (eth_tx_valid), .eth_tx_data (eth_tx_data),
+        .eth_tx_last (eth_tx_last), .eth_tx_pop (eth_tx_pop)
     );
 
     // ---------------------------------------------------------------- keyboard
@@ -271,6 +281,27 @@ module soc #(
     wire        spk;
     wire [7:0]  xt_post;
     wire [15:0] cpu_cs, cpu_ip;
+    wire        net_cs, net_we, net_wr, net_rd, net_wait, nic_irq;
+    wire [4:0]  net_a;
+    wire [7:0]  net_din, net_dout;
+    wire        n_mreq, n_mwe, n_mack;
+    wire [23:0] n_maddr;
+    wire [15:0] n_mwdata;
+    wire [1:0]  n_mbe;
+
+    // NE2000-compatible network card at 300h, IRQ 3. Card memory: SDRAM 110000h (word 88000h).
+    // Its frames are link channel 2, which the ESP routes (NAT) to the Wi-Fi network.
+    ne2k #(.MEM_BASE(24'h088000)) nic (
+        .clk (clk), .rst (rst), .soft_rst (cpu_rst),
+        .io_cs (net_cs), .io_we (net_we), .io_a (net_a), .io_wr (net_wr), .io_rd (net_rd),
+        .io_din (net_din), .io_dout (net_dout), .io_wait (net_wait), .irq (nic_irq),
+        .m_req (n_mreq), .m_we (n_mwe), .m_addr (n_maddr), .m_wdata (n_mwdata), .m_be (n_mbe),
+        .m_ack (n_mack), .m_rdata (mrdata),
+        .rx_valid (dec_valid), .rx_first (dec_first), .rx_data (dec_data),
+        .rx_end (fend), .rx_good (fend_good),
+        .tx_req (eth_tx_req), .tx_valid (eth_tx_valid), .tx_data (eth_tx_data),
+        .tx_last (eth_tx_last), .tx_pop (eth_tx_pop)
+    );
     wire        dev_cs, dev_wr, dev_rd;
     wire [3:0]  dev_a;
     wire [7:0]  dev_din;
@@ -328,7 +359,10 @@ module soc #(
         .ld_addr (ld_addr), .ld_done (ld_done), .ld_err (ld_err),
         .dev_cs (dev_cs), .dev_a (dev_a), .dev_wr (dev_wr), .dev_rd (dev_rd), .dev_din (dev_din),
         .dev_dout (dev_dout), .dev_wait (dev_wait),
-        .irq_ext (6'd0), .post (xt_post), .cpu_halted_dbg (), .dbg_cs (cpu_cs), .dbg_ip (cpu_ip)
+        .net_cs (net_cs), .net_we (net_we), .net_a (net_a), .net_wr (net_wr), .net_rd (net_rd),
+        .net_din (net_din), .net_dout (net_dout), .net_wait (net_wait),
+        .irq_ext ({4'd0, nic_irq, 1'b0}),          // NE2000 on IRQ 3
+        .post (xt_post), .cpu_halted_dbg (), .dbg_cs (cpu_cs), .dbg_ip (cpu_ip)
     );
 
     assign dac_l = spk ? 6'h24 : 6'h1C;        // PC speaker (the laptop's knob sets the volume)
@@ -338,23 +372,25 @@ module soc #(
     // Three masters with the same hold-until-ack protocol: the CPU and the bridge (the one not
     // served last wins a tie), and the video row fetcher, which takes every other slot at most
     // when others are waiting (a row of 128 words then takes ~55 us of its 331 us).
-    localparam G_NONE = 2'd0, G_CPU = 2'd1, G_BR = 2'd2, G_VID = 2'd3;
-    reg  [1:0] grant;
-    reg        last_cpu, last_vid;
+    localparam G_NONE = 3'd0, G_CPU = 3'd1, G_BR = 3'd2, G_VID = 3'd3, G_NIC = 3'd4;
+    reg  [2:0] grant;
+    reg        last_cpu, last_vid, last_nic;
     wire       mack;
     wire       vf_req;
     wire [13:0] vf_addr;
     always @(posedge clk) begin
         if (rst) begin
-            grant <= G_NONE; last_cpu <= 1'b0; last_vid <= 1'b0;
+            grant <= G_NONE; last_cpu <= 1'b0; last_vid <= 1'b0; last_nic <= 1'b0;
         end else case (grant)
             G_NONE:
-                if (vf_req && (!last_vid || !(c_mreq || b_mreq))) begin
+                if (vf_req && (!last_vid || !(c_mreq || b_mreq || n_mreq))) begin
                     grant <= G_VID; last_vid <= 1'b1;
+                end else if (n_mreq && (!last_nic || !(c_mreq || b_mreq))) begin
+                    grant <= G_NIC; last_nic <= 1'b1; last_vid <= 1'b0;
                 end else if (c_mreq && (!b_mreq || !last_cpu)) begin
-                    grant <= G_CPU; last_cpu <= 1'b1; last_vid <= 1'b0;
+                    grant <= G_CPU; last_cpu <= 1'b1; last_vid <= 1'b0; last_nic <= 1'b0;
                 end else if (b_mreq) begin
-                    grant <= G_BR;  last_cpu <= 1'b0; last_vid <= 1'b0;
+                    grant <= G_BR;  last_cpu <= 1'b0; last_vid <= 1'b0; last_nic <= 1'b0;
                 end
             default:
                 if (mack) grant <= G_NONE;
@@ -362,16 +398,19 @@ module soc #(
     end
     wire        use_cpu = (grant == G_CPU);
     wire        use_vid = (grant == G_VID);
-    wire        mreq    = use_cpu ? c_mreq : (grant == G_BR) ? b_mreq : use_vid ? vf_req : 1'b0;
-    wire        mwe     = use_cpu ? c_mwe    : use_vid ? 1'b0  : b_mwe;
+    wire        use_nic = (grant == G_NIC);
+    wire        mreq    = use_cpu ? c_mreq : (grant == G_BR) ? b_mreq : use_vid ? vf_req :
+                          use_nic ? n_mreq : 1'b0;
+    wire        mwe     = use_cpu ? c_mwe    : use_vid ? 1'b0  : use_nic ? n_mwe : b_mwe;
     // the bridge's space 1 (video memory) is SDRAM at B8000: word 5C000h + offset
-    wire [7:0]  mspace  = use_cpu ? c_mspace : use_vid ? 8'd1  : b_mspace;
-    wire [23:0] maddr   = use_cpu ? c_maddr  : use_vid ? {10'd0, vf_addr} : b_maddr;
-    wire [15:0] mwdata  = use_cpu ? c_mwdata : b_mwdata;
-    wire [1:0]  mbe     = use_cpu ? c_mbe    : use_vid ? 2'b11 : b_mbe;
+    wire [7:0]  mspace  = use_cpu ? c_mspace : use_vid ? 8'd1  : use_nic ? 8'd0 : b_mspace;
+    wire [23:0] maddr   = use_cpu ? c_maddr  : use_vid ? {10'd0, vf_addr} : use_nic ? n_maddr : b_maddr;
+    wire [15:0] mwdata  = use_cpu ? c_mwdata : use_nic ? n_mwdata : b_mwdata;
+    wire [1:0]  mbe     = use_cpu ? c_mbe    : use_vid ? 2'b11 : use_nic ? n_mbe : b_mbe;
     assign c_mack = mack && use_cpu;
     assign b_mack = mack && (grant == G_BR);
     wire   vf_ack = mack && use_vid;
+    assign n_mack = mack && use_nic;
 
     // ---------------------------------------------------------------- SDRAM
     wire        sel_sd = (mspace == 8'd0) || (mspace == 8'd1);

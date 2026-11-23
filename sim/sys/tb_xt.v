@@ -55,7 +55,7 @@ module tb_xt;
     end
 
     xt_core dut (
-        .clk (clk), .rst (rst), .tick_pit (tick), .turbo (1'b1), .cc_div (8'd6), .boot_overlay (1'b0), .dev_wait (1'b0),
+        .clk (clk), .rst (rst), .tick_pit (tick), .turbo (1'b1), .cc_div (8'd6), .boot_overlay (1'b0), .dev_wait (1'b0), .net_dout (8'hFF), .net_wait (1'b0),
         .m_req (m_req), .m_we (m_we), .m_space (m_space), .m_addr (m_addr), .m_wdata (m_wdata),
         .m_be (m_be), .m_ack (m_ack), .m_rdata (m_rdata),
         .kb_valid (kb_valid), .kb_code (kb_code), .kb_ready (kb_ready), .spk (spk),

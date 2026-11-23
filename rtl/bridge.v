@@ -63,7 +63,13 @@ module bridge #(
     output wire          com_tx_pop,
     output reg           com_rx_valid,      // host -> COM1
     output reg  [7:0]    com_rx_data,
-    input  wire          com_rx_ready
+    input  wire          com_rx_ready,
+
+    input  wire          eth_tx_req,        // a network frame (channel 2) is waiting: send it
+    input  wire          eth_tx_valid,      // byte by byte; eth_tx_last marks its end
+    input  wire [7:0]    eth_tx_data,
+    input  wire          eth_tx_last,
+    output wire          eth_tx_pop
 );
     localparam [7:0] OP_PING    = 8'h00;
     localparam [7:0] OP_READ    = 8'h01;
@@ -112,11 +118,14 @@ module bridge #(
     localparam B_CRX_F2  = 5'd27;
     localparam B_CTX_HDR = 5'd28;           // channel 1 out: COM1 bytes to the host
     localparam B_CTX     = 5'd29;
+    localparam B_ETX_HDR = 5'd30;           // channel 2 out: a network frame (ne2k)
+    localparam B_ETX     = 5'd31;
 
     reg [4:0] state;
     reg       pend;                         // a frame arrived while a COM1 frame was going out
     reg [AW:0] pend_len;
-    assign busy = pend || (state != B_IDLE && state != B_CTX_HDR && state != B_CTX);
+    assign busy = pend || (state != B_IDLE && state != B_CTX_HDR && state != B_CTX &&
+                           state != B_ETX_HDR && state != B_ETX);
 
     reg [5:0]  ctx_n;                       // COM1 bytes in the current outgoing frame
     reg [AW:0] crx_k;
@@ -248,6 +257,15 @@ module bridge #(
                 tx_data  = com_tx_data;
                 tx_last  = (ctx_n == 6'd31) || (com_tx_n == 5'd1);
             end
+            B_ETX_HDR: begin
+                tx_valid = 1'b1;
+                tx_data  = 8'h02;
+            end
+            B_ETX: begin                        // (waits, mid-frame, if the NIC is behind)
+                tx_valid = eth_tx_valid;
+                tx_data  = eth_tx_data;
+                tx_last  = eth_tx_last;
+            end
             B_SP_SEND: begin
                 tx_valid = 1'b1;
                 tx_data  = sp_rbyte;
@@ -264,6 +282,7 @@ module bridge #(
 
     wire fire = tx_valid && tx_ready;
     assign com_tx_pop = fire && (state == B_CTX);
+    assign eth_tx_pop = fire && (state == B_ETX);
 
     // ---------------------------------------------------------------- main FSM
     task respond;                           // send the 4-byte header, then go to `nxt`
@@ -334,6 +353,8 @@ module bridge #(
                         ld_v1 <= 1'b0;
                         ld_v2 <= 1'b0;
                         state <= B_LOAD;
+                    end else if (eth_tx_req) begin
+                        state <= B_ETX_HDR;
                     end else if (com_tx_valid) begin
                         ctx_n <= 6'd0;
                         state <= B_CTX_HDR;
@@ -363,7 +384,7 @@ module bridge #(
                         crx_k <= 1;                 // COM1 bytes start after the channel byte
                         state <= B_CRX;
                     end else if (h_chan != 8'd0)
-                        state <= B_IDLE;            // channels 2 and 3: nothing listens yet
+                        state <= B_IDLE;            // channel 2 goes to the NIC from link_rx (dec_*); 3: none
                     else case (h_op)
                         OP_PING:
                             if (plen != 3) respond(ST_BADLEN, 1'b1, B_IDLE);
@@ -633,6 +654,12 @@ module bridge #(
                     end
 
                 // ---- channel 1 out: one frame of up to 32 UART bytes
+                B_ETX_HDR:
+                    if (fire)
+                        state <= B_ETX;
+                B_ETX:
+                    if (fire && tx_last)
+                        state <= B_IDLE;
                 B_CTX_HDR:
                     if (fire)
                         state <= B_CTX;

@@ -9,7 +9,8 @@
 # Your tree is never modified: it is cloned to $ELKS_OCB, which is reset to your tree's HEAD
 # on every run (uncommitted changes in your tree are NOT built), then elks-patches/*.patch
 # are applied. The config is your tree's .config (or ibmpc-1440.config if it has none).
-# The image gets elks-patches/bootopts as /bootopts, and ~/ept's ept if you have it.
+# The image gets elks-patches/bootopts as /bootopts, and ept built from ~/ept's sources if you
+# have them (~/ept itself isn't written to).
 #
 #   ELKS_SRC   your ELKS tree               (default ~/elks)
 #   ELKS_OCB   the build clone              (default ~/.cache/onechip8088/elks-ocb)
@@ -50,12 +51,14 @@ make -C image hd32-minix >> build.log 2>&1
 IMG=image/hd32-minix.img
 mfs $IMG cp "$REPO/elks-patches/bootopts" /bootopts
 
-# ept: package tool, built against the tree libc (as in ~/elks-local/mkimg.sh)
+# ept: package tool, built from a copy of ~/ept's sources against this tree's libc, in the
+# variant its flags need (tools/elks-cc; -mregparmcall must link regparmcall/libc.a)
 EPT=~/ept
-if [ -d $EPT ] && [ -d ~/elks-local/bin ]; then
-	PATH=~/elks-local/bin:$PATH make -C $EPT > /dev/null
-	chmod 755 $EPT/ept
-	mfs $IMG cp $EPT/ept /bin/ept
+if [ -f $EPT/ept.c ]; then
+	mkdir -p ept-build
+	cp $EPT/ept.c $EPT/Makefile ept-build/
+	ELKS_TREE="$OCB" make -s -C ept-build CC="$REPO/tools/elks-cc" -B ept > /dev/null
+	mfs $IMG cp ept-build/ept /bin/ept
 	echo "added /bin/ept"
 fi
 

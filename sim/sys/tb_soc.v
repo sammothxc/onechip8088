@@ -140,7 +140,7 @@ module tb_soc;
     end
 
     // ---------------------------------------------------------------- link: host side
-    integer div = 373;
+    integer div = 21;                   // the link at power-up (soc LINK_DIV)
     localparam BYTE_CYC = 10 * 373;
 
     function [15:0] crc_upd(input [15:0] c, input [7:0] d);
