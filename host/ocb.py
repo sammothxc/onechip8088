@@ -25,8 +25,8 @@
   ocb.py sdflash [--image IMG [--base OLD]]
                                       hold the 8088 and write the firmware (tools/mksd.py layout)
                                       into the card's MBR gap; with --image, first the image's
-                                      non-empty sectors, or with --base (the image already on
-                                      the card) every sector that differs, zeros included
+                                      non-empty sectors; with --base (the image last written),
+                                      also the sectors that were non-empty in that one
   ocb.py sdboot [--cc N]              reset the 8088 into the boot ROM (boots from the SD card,
                                       as at power-up); then COM1 console like serve
   ocb.py sdinfo                       initialize the SD card; type, capacity, CID
@@ -465,6 +465,9 @@ def boot(br, a):
         ctl = 0x04 | (0x02 if a.cc == 0 else 0)     # overlay on: the boot ROM at FFFF0
         br.write(BOARD + 8, bytes([ctl, a.cc or 6]))
         br.write(BOARD + 8, bytes([ctl | 1, a.cc or 6]))
+        if a.reset_only:
+            print("8088 reset into the SD boot ROM")
+            return
         print("8088 reset into the SD boot ROM. COM1 below; Ctrl-] quits.\n")
         return serve(br, a, disk, disk_size)
     if a.cmd == "serve":
@@ -593,10 +596,11 @@ def main():
     p = sub.add_parser("post"); p.add_argument("value", type=num)
     p = sub.add_parser("sdflash"); p.add_argument("--image")
     p.add_argument("--start", type=num, default=0, help="resume: skip image sectors below this LBA")
-    p.add_argument("--base", help="the image already on the card: write only the sectors that differ "
-                                  "(zero ones included)")
+    p.add_argument("--base", help="the image last written to the card: write every sector that is "
+                                  "non-empty in it or in the new image (undoes what ran since)")
     p.add_argument("--baud", type=int, default=0)
     p = sub.add_parser("sdboot")
+    p.add_argument("--reset-only", action="store_true", help="reset into the boot ROM and exit")
     p.add_argument("--disk", default=os.path.expanduser(
         "~/.cache/onechip8088/elks/v0.9.2/hd32mbr-minix.img"), help=argparse.SUPPRESS)
     p.add_argument("--baud", type=int, default=0)
@@ -740,8 +744,8 @@ def main():
                 if a.base:
                     base = open(a.base, "rb").read()
                     base += bytes(max(0, len(img) - len(base)))
-                    want = lambda i: img[i * 512:(i + 1) * 512] != base[i * 512:(i + 1) * 512]
-                    what = f"sectors of {a.image} that differ from {a.base}"
+                    want = lambda i: any(img[i * 512:(i + 1) * 512]) or any(base[i * 512:(i + 1) * 512])
+                    what = f"sectors of {a.image} (non-empty in it or in {a.base})"
                 else:
                     want = lambda i: any(img[i * 512:(i + 1) * 512])
                     what = f"non-empty sectors of {a.image}"

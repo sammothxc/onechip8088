@@ -1,0 +1,11 @@
+## /bootopts 1023 max -- onechip8088 (OneChipBook-12)
+dmesg=1
+hma=kernel
+sync=15
+## No umb=: C0000-FFFFF is ROM space on onechip8088 (SD disk ROM at C8000, BIOS at FC000).
+## No NIC: networking will be SLIP over COM1.
+#FTRACE=1
+#strace
+#kstack
+#istack
+#debug=1
