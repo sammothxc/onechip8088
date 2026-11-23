@@ -1,8 +1,15 @@
 # onechip-esp
 
-ESP-01S firmware for the OneChipBook's internal module header. It turns the module's UART, which is
-wired to the FPGA, into a raw TCP socket on your LAN. It also supports over-the-air (OTA) updates, so
-after the first flash the module never has to come out again.
+ESP-01S firmware for the OneChipBook's internal module header. The module's UART is wired to the
+FPGA and carries the onechip8088 link (SLIP frames, docs/link-protocol.md). The firmware:
+
+- passes link frames between the FPGA and a host on TCP port 2323 (the debug bridge and COM1);
+- routes the 8088's network: link channel 2 carries Ethernet frames to an lwIP interface here
+  (10.0.2.2/24; the 8088 is 10.0.2.15), NATed out through the Wi-Fi station. TCP ports 22 and 23
+  on the module forward to the 8088, so `ssh`/`telnet onechip-esp.local` reach ELKS;
+- updates over the air (OTA), so after the first flash the module never has to come out again.
+  After a crash or watchdog reset it starts in safe mode (no router; OTA works) so a bad build
+  can always be replaced.
 
 ## Wiring inside the OneChipBook
 
@@ -45,6 +52,7 @@ libnss-mdns for mDNS.
 | Read baud | `curl http://onechip-esp.local/baud` |
 | Change baud (persists) | `curl -u admin:PASS 'http://onechip-esp.local/baud?set=921600'` |
 | Reboot | `curl -u admin:PASS http://onechip-esp.local/reboot` |
+| Network test mode | `curl -u admin:PASS 'http://onechip-esp.local/nettest?on=1'`: channel 2 to and from the host instead of the FPGA |
 | OTA via PlatformIO | `ONECHIP_OTA_PASS=PASS pio run -e ota -t upload` |
 | OTA via HTTP | `curl -u admin:PASS -F 'firmware=@.pio/build/serial/firmware.bin' http://onechip-esp.local/update` |
 
