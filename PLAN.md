@@ -370,6 +370,17 @@ keyboard.**
   position). Confirmed on hardware.
 - Next: SW1 = turbo.
 
+**CPU speed 2026-11-24: why, and the Next186 plan.** Network and disk throughput are CPU-bound
+(ELKS pinging itself takes 60 ms, as long as a ping out through the NIC). `tb_soc +busstat` during
+the BIOS POST: 35% of the CPU's time waits on memory (10.4 clocks per byte access), 65% is MCL86
+microcode; ~1.5x an XT. A cache alone could give ~1.4x. Next186 (80186-compatible, 1 instruction
+per clock when fed; LGPL-2.1+, fetched by tools/fetch_next186.sh into rtl/ext/): fit test
+(quartus/next186_fit) 3,190 LEs, no M4K, but ~26 MHz on the EP1C12 (decode -> ALU -> flags), so it
+runs on the 42.95 MHz clock with CE at most every other cycle and a 2-cycle multicycle constraint.
+Plan: a build switch (CPU_NEXT186; soc186 revision) and a BIU on the existing byte bus for
+correctness (CPU tests, ELKS in sim, then hardware), then a 16-bit path and a cache in the 31 M4K
+MCL86's microcode frees, for speed.
+
 **Memory 2026-11-23: 736 KB conventional + 238 KB upper memory.** The BIOS is built with
 MAX_RAM_SIZE 736 (RAM runs to the CGA text at B8000). Only the disk ROM (C8000-C87FF) and the BIOS
 (FC000-FFFFF) are write-protected now; the rest of C0000-FBFFF is RAM, given to ELKS as

@@ -42,7 +42,19 @@ if ! cmp -s "$CONFIG" .config; then
 	cp "$CONFIG" .config
 	rm -f include/autoconf.h                 # regenerated from the new .config
 fi
+# Compiler: the distro ia16-elf-gcc, but linking THIS tree's libc (installed into cross/ by the
+# build), in the variant the flags need. Without it ELKS's userland compiles against this tree's
+# headers and links the distro's bundled (0.9.0) libc. (A tree-local toolchain from ELKS's
+# tools/build.sh would do the same job; this avoids building one per clone.)
+if [ ! -x cross/bin/ia16-elf-gcc ]; then
+	mkdir -p cross/bin
+	printf '#!/bin/sh\nELKS_TREE="%s" ELKS_CC_NOINC=1 exec "%s/tools/elks-cc" "$@"\n' "$OCB" "$REPO" > cross/bin/ia16-elf-gcc
+	chmod +x cross/bin/ia16-elf-gcc
+	rm -f include/autoconf.h
+	CLEAN=1
+fi
 . ./env.sh > /dev/null
+[ -n "$CLEAN" ] && make -s clean > /dev/null 2>&1 || true
 # a fresh clone lacks this generated file; without it autoconf.h has no keymap
 make -s -C elks/arch/i86/drivers/char/KeyMaps config.in > /dev/null
 make -j8 all > build.log 2>&1 || { tail -30 build.log; echo "build failed: $OCB/build.log"; exit 1; }

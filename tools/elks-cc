@@ -6,4 +6,11 @@ T=${ELKS_TREE:?}
 D=$T/cross/ia16-elf/lib/elkslibc
 case " $* " in *" -mcmodel=medium "*) D=$D/medium ;; esac
 case " $* " in *" -mregparmcall "*) D=$D/regparmcall ;; *" -mrtd "*) D=$D/rtd ;; esac
+# ELKS_CC_NOINC=1: the libc only (inside an ELKS tree, whose Makefiles supply the -I paths in
+# their own order); otherwise also the tree's headers (for programs built outside it, like ept)
+# (and only when linking: -B would also put the libc's installed include/ into the header search)
+if [ -n "$ELKS_CC_NOINC" ]; then
+	case " $* " in *" -c "*|*" -S "*|*" -E "*|*" -M "*|*" -MM "*) exec /usr/bin/ia16-elf-gcc "$@" ;; esac
+	exec /usr/bin/ia16-elf-gcc -B$D/ -L$D "$@"
+fi
 exec /usr/bin/ia16-elf-gcc -I$T/libc/include -I$T/elks/include -I$T/include -B$D/ -L$D "$@"

@@ -40,3 +40,6 @@ quartus/mcl86_fit/*.pof
 
 # Firmware build output (the BIOS is GPL-3 and fetched, not vendored)
 fw/build/
+
+# third-party RTL fetched at build time (tools/fetch_*.sh)
+rtl/ext/

@@ -319,6 +319,22 @@ module tb_soc;
         end
     end
 
+    // +busstat: how much of the CPU's running time goes to waiting on the memory/I/O bus
+    integer bs_run = 0, bs_wait = 0, bs_cyc = 0, bs_mem = 0, bs_memwait = 0;
+    reg     bs_on;
+    initial bs_on = $test$plusargs("busstat");
+    always @(posedge clk) if (bs_on && dut.cpu_run && !dut.cpu_rst) begin
+        bs_run = bs_run + 1;
+        if (dut.pc.bus_req) begin
+            bs_wait = bs_wait + 1;
+            if (!dut.pc.bus_io && !dut.pc.bus_inta) bs_memwait = bs_memwait + 1;
+        end
+        if (dut.pc.bus_ack) begin
+            bs_cyc = bs_cyc + 1;
+            if (!dut.pc.bus_io && !dut.pc.bus_inta) bs_mem = bs_mem + 1;
+        end
+    end
+
     task dump_screen;
         integer r, c, cidx, cols, rows;
         reg [7:0] ch;
@@ -504,6 +520,8 @@ module tb_soc;
                  now_ms(0), dut.post, dut.pc.cpu.biu.biu_register_cs, dut.pc.cpu.biu.pfq_addr_out,
                  reqs, com_bytes, polls, card.reads, card.writes, ram.errors);
         dump_screen;
+        if (bs_on) $display("busstat: %0d clocks running, %0d (%0d%%) with a bus cycle pending; %0d bus cycles (%0d memory), memory: %0d.%01d clocks each",
+                            bs_run, bs_wait, bs_wait * 100 / bs_run, bs_cyc, bs_mem, bs_memwait / bs_mem, (bs_memwait * 10 / bs_mem) % 10);
         if (vchk_on) $display("vidcheck: %0d pixels checked, %0d mismatches; geocheck (stretched): %0d pixels, %0d wrong",
                               vchk, vbad, gchk, gbad);
         if ($test$plusargs("history")) dump_ring;
