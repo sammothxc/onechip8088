@@ -273,11 +273,16 @@ module soc #(
                  .out_valid (x1_valid), .out_data (x1_data), .out_ready (x1_ready));
 
     // ---------------------------------------------------------------- the PC
-    wire        c_mreq, c_mwe, c_mack;
+    wire        c_mreq, c_mwe, c_mack, c_mburst;     // the CPU side of the arbiter (from the cache)
     wire [7:0]  c_mspace;
     wire [23:0] c_maddr;
     wire [15:0] c_mwdata;
     wire [1:0]  c_mbe;
+    wire        x_mreq, x_mwe, x_mack;              // xt_core's memory port (into the cache)
+    wire [7:0]  x_mspace;
+    wire [23:0] x_maddr;
+    wire [15:0] x_mwdata, x_mrdata;
+    wire [1:0]  x_mbe;
     wire [13:0] crt_start, crt_cursor;
     wire        crt_wide;
     wire [5:0]  crt_cs;
@@ -353,8 +358,8 @@ module soc #(
     xt_core pc (
         .clk (clk), .rst (cpu_rst), .tick_pit (tick_pit), .turbo (cpu_turbo), .cc_div (cpu_ccdiv),
         .boot_overlay (boot_overlay),
-        .m_req (c_mreq), .m_we (c_mwe), .m_space (c_mspace), .m_addr (c_maddr),
-        .m_wdata (c_mwdata), .m_be (c_mbe), .m_ack (c_mack), .m_rdata (mrdata),
+        .m_req (x_mreq), .m_we (x_mwe), .m_space (x_mspace), .m_addr (x_maddr),
+        .m_wdata (x_mwdata), .m_be (x_mbe), .m_ack (x_mack), .m_rdata (x_mrdata),
         .kb_valid (x1_valid), .kb_code (x1_data), .kb_ready (x1_ready), .spk (spk),
         .com_tx_valid (com_tx_valid), .com_tx_data (com_tx_data), .com_tx_ready (ctx_n != 5'd16),
         .com_rx_valid (u_take), .com_rx_data (cq_o), .com_rx_ready (u_rx_ready),
@@ -413,6 +418,7 @@ module soc #(
     wire [15:0] mwdata  = use_cpu ? c_mwdata : use_nic ? n_mwdata : b_mwdata;
     wire [1:0]  mbe     = use_cpu ? c_mbe    : use_vid ? 2'b11 : use_nic ? n_mbe : b_mbe;
     assign c_mack = mack && use_cpu;
+
     assign b_mack = mack && (grant == G_BR);
     wire   vf_ack = mack && use_vid;
     assign n_mack = mack && use_nic;
@@ -423,12 +429,30 @@ module soc #(
     wire        sd_ack;
     wire [15:0] sd_rdata;
 
+    wire        sd_rvalid;
+    wire [1:0]  sd_rword;
     sdram #(.INIT_CYCLES(SDRAM_INIT)) mem (
         .clk (clk), .rst (rst), .req (mreq && sel_sd), .we (mwe), .addr (sd_addr), .wdata (mwdata),
-        .be (mbe), .ack (sd_ack), .rdata (sd_rdata), .ready (mready),
+        .be (mbe), .burst (use_cpu && c_mburst), .ack (sd_ack), .rdata (sd_rdata),
+        .rvalid (sd_rvalid), .rword (sd_rword), .ready (mready),
         .sdram_cke (sdram_cke), .sdram_cs_n (sdram_cs_n), .sdram_ras_n (sdram_ras_n),
         .sdram_cas_n (sdram_cas_n), .sdram_we_n (sdram_we_n), .sdram_ba (sdram_ba),
         .sdram_a (sdram_a), .sdram_dqm ({sdram_udqm, sdram_ldqm}), .sdram_dq (sdram_dq)
+    );
+
+    // ---------------------------------------------------------------- CPU cache
+    // 8 KB between xt_core and the arbiter (rtl/cache.v). Line fills are SDRAM bursts; the
+    // bridge's SDRAM writes (link disk, host loads) invalidate the lines they touch.
+    wire [31:0] cache_hits, cache_misses;
+    cache cpu_cache (
+        .clk (clk), .rst (cpu_rst),
+        .c_req (x_mreq), .c_we (x_mwe), .c_space (x_mspace), .c_addr (x_maddr),
+        .c_wdata (x_mwdata), .c_be (x_mbe), .c_ack (x_mack), .c_rdata (x_mrdata),
+        .m_req (c_mreq), .m_we (c_mwe), .m_space (c_mspace), .m_addr (c_maddr),
+        .m_wdata (c_mwdata), .m_be (c_mbe), .m_burst (c_mburst), .m_ack (c_mack),
+        .m_rdata (mrdata), .m_rvalid (sd_rvalid && use_cpu), .m_rword (sd_rword),
+        .snoop_we (mack && grant == G_BR && mwe && sel_sd), .snoop_addr (sd_addr),
+        .hits (cache_hits), .misses (cache_misses)
     );
 
     // ---------------------------------------------------------------- boot ROM, video and board registers

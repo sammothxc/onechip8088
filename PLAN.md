@@ -370,6 +370,14 @@ keyboard.**
   position). Confirmed on hardware.
 - Next: SW1 = turbo.
 
+**CPU cache 2026-11-24.** `rtl/cache.v`: 8 KB direct-mapped, 8-byte lines, write-through,
+between xt_core and the arbiter (both CPUs); line fills are 4-word SDRAM bursts (new burst mode in
+sdram.v, `sim/mem/tb_sdram_burst.v`); the bridge's SDRAM writes invalidate their lines (snoop).
+99.9% hits in simulation; a memory access went from 10.2 to 5.9 clocks. Next186 + cache on the
+OneChipBook: login 2.62 s after kernel start (MCL86 9.3), ping 13 ms (60), 64 KB download 1.36 s
+(4.54), SD write 1.87 s (4.47). 10.8k LEs, 32 M4K. Next: 16-bit transfers (still ~6 clocks per
+byte of handshake: BIU, xt_core, cache).
+
 **Next186 on hardware 2026-11-24.** `quartus/soc186` (design ID 3) runs Next186 behind
 `rtl/cpu/next186_cpu.v`; `soc` (ID 2) stays MCL86; `make CPU=next186` for simulation. The core is
 patched (rtl/ext-patches/next186): ESC opcodes are NOPs (the BIOS's 8087 test looped on INT 7) and

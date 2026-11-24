@@ -527,6 +527,8 @@ module tb_soc;
         dump_screen;
         if (bs_on) $display("busstat: %0d clocks running, %0d (%0d%%) with a bus cycle pending; %0d bus cycles (%0d memory), memory: %0d.%01d clocks each",
                             bs_run, bs_wait, $rtoi(100.0 * bs_wait / bs_run), bs_cyc, bs_mem, bs_memwait / bs_mem, (bs_memwait * 10 / bs_mem) % 10);
+        if (bs_on) $display("cache: %0d hits, %0d misses (%0d%% hits)", dut.cache_hits, dut.cache_misses,
+                            $rtoi(100.0 * dut.cache_hits / (dut.cache_hits + dut.cache_misses + 1)));
         if (vchk_on) $display("vidcheck: %0d pixels checked, %0d mismatches; geocheck (stretched): %0d pixels, %0d wrong",
                               vchk, vbad, gchk, gbad);
         if ($test$plusargs("history")) dump_ring;

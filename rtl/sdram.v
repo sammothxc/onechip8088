@@ -14,6 +14,11 @@
 // data is captured on the falling edge of clk (that's the SDRAM's own rising edge). With CAS
 // latency 2 it is valid then, because tAC (6 ns) is far inside the 23.3 ns cycle.
 //
+// Burst reads (burst = 1 with a read, for cache line fills): one ACTIVATE, then READs of the 4
+// words of the aligned group addr[23:2] on 4 consecutive clocks (the last with auto-precharge);
+// each word comes out on rdata with an rvalid pulse and its index rword, ack with the last one.
+// About 10 clocks for 4 words instead of 4 x 7.
+//
 // Timeline, in clk cycles (each command is registered, so it reaches the pins one cycle after
 // its state):
 //   ACT @0, NOP, READ+AP @2, NOP, capture @2+READ_CAP, ack    (7 clocks per read)
@@ -32,8 +37,11 @@ module sdram #(
     input  wire [23:0] addr,
     input  wire [15:0] wdata,
     input  wire [1:0]  be,
+    input  wire        burst,           // with a read: the 4 words of addr's aligned group
     output reg         ack,
     output reg  [15:0] rdata,
+    output reg         rvalid,          // a word of a burst read is on rdata (also with ack)
+    output reg  [1:0]  rword,           // its index
     output reg         ready,
 
     output wire        sdram_cke,
@@ -73,6 +81,8 @@ module sdram #(
     localparam S_RCAP  = 4'd8;
     localparam S_WDONE = 4'd9;
     localparam S_WAIT  = 4'd10;
+    localparam S_BREAD = 4'd11;         // burst: issuing the 4 READs
+    localparam S_BWAIT = 4'd12;         // burst: the last words coming back
 
     reg [3:0]  cmd;
     reg [15:0] dq_out;
@@ -95,7 +105,10 @@ module sdram #(
     reg [8:0]  ref_cnt;
     reg        ref_due;
 
-    reg        l_we;
+    reg        l_we, l_burst;
+    reg [1:0]  bk;                      // burst: next word to READ
+    reg [READ_CAP-1:0] bpipe;           // burst: READs issued 1..READ_CAP clocks ago
+    reg [2*READ_CAP-1:0] bidx;          // ... and their word indexes
     reg [23:0] l_addr;
     reg [15:0] l_wdata;
     reg [1:0]  l_be;
@@ -105,6 +118,15 @@ module sdram #(
         dq_oe     <= 1'b0;
         sdram_dqm <= 2'b00;
         ack       <= 1'b0;
+        rvalid    <= 1'b0;
+        // burst reads in flight: capture each word READ_CAP clocks after its READ state
+        bpipe <= {bpipe[READ_CAP-2:0], 1'b0};
+        bidx  <= {bidx[2*READ_CAP-3:0], 2'b00};
+        if (bpipe[READ_CAP-1]) begin
+            rdata  <= dq_neg;
+            rvalid <= 1'b1;
+            rword  <= bidx[2*READ_CAP-1:2*READ_CAP-2];
+        end
 
         if (rst) begin
             state   <= S_INIT;
@@ -116,6 +138,7 @@ module sdram #(
             ref_due <= 1'b0;
             sdram_a <= 13'd0;
             sdram_ba <= 2'd0;
+            bpipe   <= {READ_CAP{1'b0}};
         end else begin
             if (ref_cnt == REFRESH_CYCLES - 1) begin
                 ref_cnt <= 9'd0;
@@ -175,6 +198,7 @@ module sdram #(
                         state   <= S_WAIT;
                     end else if (req && !ack) begin     // !ack: the requester drops req a cycle late
                         l_we     <= we;
+                        l_burst  <= burst && !we;
                         l_addr   <= addr;
                         l_wdata  <= wdata;
                         l_be     <= be;
@@ -188,7 +212,9 @@ module sdram #(
 
                 S_RW: begin
                     sdram_a <= {2'b00, 1'b1, 1'b0, l_addr[8:0]};    // A10: auto-precharge
-                    if (l_we) begin
+                    if (l_burst) begin
+                        bk    <= 2'd0;
+                    end else if (l_we) begin
                         cmd       <= CMD_WRITE;
                         dq_out    <= l_wdata;
                         dq_oe     <= 1'b1;
@@ -200,8 +226,21 @@ module sdram #(
                         cnt  <= RCAP_WAIT;
                         next <= S_RCAP;
                     end
-                    state <= S_WAIT;
+                    state <= l_burst ? S_BREAD : S_WAIT;
                 end
+                S_BREAD: begin                              // READ word bk (the last: precharge)
+                    cmd       <= CMD_READ;
+                    sdram_a   <= {2'b00, bk == 2'd3, 1'b0, l_addr[8:2], bk};
+                    bpipe[0]  <= 1'b1;
+                    bidx[1:0] <= bk;
+                    bk        <= bk + 2'd1;
+                    if (bk == 2'd3) state <= S_BWAIT;
+                end
+                S_BWAIT:                                    // the last word: ack with it
+                    if (bpipe[READ_CAP-1] && ~|bpipe[READ_CAP-2:0]) begin
+                        ack   <= 1'b1;
+                        state <= S_IDLE;
+                    end
 
                 S_RCAP: begin
                     rdata <= dq_neg;
