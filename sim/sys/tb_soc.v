@@ -440,6 +440,7 @@ module tb_soc;
     // A ring of the last 64 events: instruction dispatches (CS:IP of the opcode, the opcode) and
     // interrupt acknowledges (vector). Printed once when the CPU first runs from RAM below
     // 1000h:0 during POST (the BIOS never does), or at the end.
+`ifndef CPU_NEXT186                     // (MCL86's internals)
     wire        tr_disp = !dut.cpu_rst && !dut.pc.cpu.eu.eu_stall_pipeline &&
                           dut.pc.cpu.eu.eu_opcode_type == 3'h1 && dut.pc.cpu.eu.eu_jump_boolean &&
                           dut.pc.cpu.eu.eu_opcode_jump_src == 3'h1;
@@ -478,6 +479,10 @@ module tb_soc;
             rp = rp + 1;
         end
     end
+`else
+    task dump_ring; begin end endtask
+    integer dumped = 0;
+`endif
 
     // ---------------------------------------------------------------- host polling traffic
     // +poll: keep reading the link-disk registers like ocb.py boot does, so the bridge competes
@@ -517,11 +522,11 @@ module tb_soc;
         end
         wait (cyc >= ms * 42955);
         $display("[%0d ms] end; POST %02h, CS:IP %04h:%04h, %0d disk requests, %0d COM1 bytes, %0d polls, SD %0d reads %0d writes, SDRAM violations %0d",
-                 now_ms(0), dut.post, dut.pc.cpu.biu.biu_register_cs, dut.pc.cpu.biu.pfq_addr_out,
+                 now_ms(0), dut.post, dut.cpu_cs, dut.cpu_ip,
                  reqs, com_bytes, polls, card.reads, card.writes, ram.errors);
         dump_screen;
         if (bs_on) $display("busstat: %0d clocks running, %0d (%0d%%) with a bus cycle pending; %0d bus cycles (%0d memory), memory: %0d.%01d clocks each",
-                            bs_run, bs_wait, bs_wait * 100 / bs_run, bs_cyc, bs_mem, bs_memwait / bs_mem, (bs_memwait * 10 / bs_mem) % 10);
+                            bs_run, bs_wait, $rtoi(100.0 * bs_wait / bs_run), bs_cyc, bs_mem, bs_memwait / bs_mem, (bs_memwait * 10 / bs_mem) % 10);
         if (vchk_on) $display("vidcheck: %0d pixels checked, %0d mismatches; geocheck (stretched): %0d pixels, %0d wrong",
                               vchk, vbad, gchk, gbad);
         if ($test$plusargs("history")) dump_ring;

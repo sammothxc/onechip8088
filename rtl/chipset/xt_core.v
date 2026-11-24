@@ -103,7 +103,12 @@ module xt_core (
     assign bus_ack = ack_r;
     assign cpu_halted_dbg = 1'b0;
 
+    // The CPU: MCL86 (8088) or, built with CPU_NEXT186, Next186 (80186). Same bus either way.
+`ifdef CPU_NEXT186
+    next186_cpu cpu (
+`else
     cpu86 cpu (
+`endif
         .clk        (clk),
         .rst        (rst),
         .turbo      (turbo),

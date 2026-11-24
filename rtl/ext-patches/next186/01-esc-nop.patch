@@ -1,0 +1,17 @@
+--- a/Next186_CPU.v
++++ b/Next186_CPU.v
+@@ -1632,9 +1632,11 @@
+ // --------------------------------  bad opcode/esc --------------------------------
+ 			default: begin
+ 				MREQ = 1'b0;
+-				ISIZE = 0;
+-				IRQ = 1'b1;
+-				if(FETCH[0][7:3] == 5'b11011) IRQL = 3'b111; // esc
++				if(FETCH[0][7:3] == 5'b11011) ISIZE = ISIZES;	// esc: no coprocessor, so a NOP as on an 8088 (onechip8088)
++				else begin
++					ISIZE = 0;
++					IRQ = 1'b1;
++				end
+ 			end
+ 		endcase
+ 	 end

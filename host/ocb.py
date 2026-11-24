@@ -455,8 +455,8 @@ LD_REG = BOARD + 0x10           # link-disk server registers (see rtl/soc.v)
 
 def boot(br, a):
     info = br.ping()
-    if info["design"] != 2:
-        sys.exit(f"the loaded bitstream is design {info['design']}, not the SoC (2)")
+    if info["design"] not in (2, 3):
+        sys.exit(f"the loaded bitstream is design {info['design']}, not the SoC (2: MCL86, 3: Next186)")
     disk = open(a.disk, "r+b")
     disk_size = os.path.getsize(a.disk)
     if a.baud:

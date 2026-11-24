@@ -370,6 +370,14 @@ keyboard.**
   position). Confirmed on hardware.
 - Next: SW1 = turbo.
 
+**Next186 on hardware 2026-11-24.** `quartus/soc186` (design ID 3) runs Next186 behind
+`rtl/cpu/next186_cpu.v`; `soc` (ID 2) stays MCL86; `make CPU=next186` for simulation. The core is
+patched (rtl/ext-patches/next186): ESC opcodes are NOPs (the BIOS's 8087 test looped on INT 7) and
+pushed FLAGS look like an 8086's (else ELKS detects a 286 and assumes PC/AT hardware). ELKS: cpu 5,
+login 4.15 s after kernel start (MCL86 9.3 s); self-ping 23 ms (60), 64 KB download 2.0 s (4.5),
+64 KB SD write 2.4 s (4.5). Still >80% memory-bound on the byte bus: next, a cache in block RAM and
+16-bit fetches. 10.5k of 12k LEs.
+
 **CPU speed 2026-11-24: why, and the Next186 plan.** Network and disk throughput are CPU-bound
 (ELKS pinging itself takes 60 ms, as long as a ping out through the NIC). `tb_soc +busstat` during
 the BIOS POST: 35% of the CPU's time waits on memory (10.4 clocks per byte access), 65% is MCL86

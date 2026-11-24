@@ -33,8 +33,19 @@ build/probe.vvp: $(PROBE_SRC) | build
 probe: build/probe.vvp
 	$(VVP) -n $< $(ARGS)
 
+# CPU=mcl86 (default, 8088) or CPU=next186 (80186; tools/fetch_next186.sh fetches the core).
+# The SoC simulator for each lives in its own directory (build/vsoc, build/vsoc186).
+CPU ?= mcl86
+ifeq ($(CPU),next186)
+CPU_SRC  := $(RTL)/cpu/next186_cpu.v $(RTL)/ext/next186/Next186_CPU.v \
+            $(RTL)/ext/next186/Next186_ALU.v $(RTL)/ext/next186/Next186_Regs.v
+CPU_DEFS := -DCPU_NEXT186
+SOCDIR   := vsoc186
+else
 CPU_SRC  := $(RTL)/cpu/cpu86.v $(RTL)/cpu/biu_sync.v $(RTL)/mcl86/eu.v $(RTL)/mcl86/eu_rom.v
 CPU_DEFS := -DMCL86_UCODE_HEX='"../rtl/mcl86/ucode_oc.hex"'
+SOCDIR   := vsoc
+endif
 
 build/cpu_smoke.vvp: cpu/tb_cpu_smoke.v $(CPU_SRC) cpu/smoke.hex | build
 	$(IVERILOG) -g2005 -Wall -Wno-timescale -Wno-implicit $(CPU_DEFS) -s tb_cpu_smoke -o $@ cpu/tb_cpu_smoke.v $(CPU_SRC)
@@ -89,14 +100,14 @@ SOC_SRC := sys/tb_soc.v sys_pll_sim.v sdram_model.v sdcard_model.v $(RTL)/soc.v 
            $(RTL)/video/cga_text.v $(RTL)/net/ne2k.v $(RTL)/chipset/xt_core.v \
            $(RTL)/chipset/pic8259.v $(RTL)/chipset/pit8253.v $(RTL)/chipset/ppi_xt.v \
            $(RTL)/chipset/uart8250.v $(RTL)/chipset/linkdisk.v $(CPU_SRC)
-build/vsoc/vsoc: $(SOC_SRC) | build
-	$(VERILATOR) $(VFLAGS) --top-module tb_soc $(CPU_DEFS) $(VIDEO_DEFS) --Mdir build/vsoc -o vsoc $(SOC_SRC) > build/vsoc.log 2>&1 || (grep -E "%Error" build/vsoc.log | head -20; false)
+build/$(SOCDIR)/vsoc: $(SOC_SRC) | build
+	$(VERILATOR) $(VFLAGS) --top-module tb_soc $(CPU_DEFS) $(VIDEO_DEFS) --Mdir build/$(SOCDIR) -o vsoc $(SOC_SRC) > build/$(SOCDIR).log 2>&1 || (grep -E "%Error" build/$(SOCDIR).log | head -20; false)
 
 build/sdcard.img: ../fw/build/sdrom.bin ../fw/build/bios.bin ../tools/mksd.py
 	python3 ../tools/mksd.py $(ELKS_IMG) -o $@
 
-vsoc: build/vsoc/vsoc build/bios.hex build/linkdisk.hex build/disk.img build/sdcard.img
-	./build/vsoc/vsoc $(XT_ARGS)
+vsoc: build/$(SOCDIR)/vsoc build/bios.hex build/linkdisk.hex build/disk.img build/sdcard.img
+	./build/$(SOCDIR)/vsoc $(XT_ARGS)
 
 clean:
 	rm -rf build

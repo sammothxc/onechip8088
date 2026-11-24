@@ -238,7 +238,12 @@ module soc #(
 
     wire       eth_tx_req, eth_tx_valid, eth_tx_last, eth_tx_pop;
     wire [7:0] eth_tx_data;
-    bridge #(.AW(AW), .DESIGN_ID(8'd2), .DIV_BOOT(LINK_DIV)) br (
+`ifdef CPU_NEXT186
+    localparam [7:0] DESIGN_ID = 8'd3;      // the SoC with Next186
+`else
+    localparam [7:0] DESIGN_ID = 8'd2;      // the SoC with MCL86
+`endif
+    bridge #(.AW(AW), .DESIGN_ID(DESIGN_ID), .DIV_BOOT(LINK_DIV)) br (
         .clk (clk), .rst (rst), .frame_ok (frame_ok), .frame_len (frame_len), .busy (busy),
         // (spi_done/spi_busy are shared; the bridge only drives SPI while the CPU is held)
         .buf_raddr (buf_raddr), .buf_rdata (buf_rdata),

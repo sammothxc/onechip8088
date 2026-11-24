@@ -43,3 +43,5 @@ fw/build/
 
 # third-party RTL fetched at build time (tools/fetch_*.sh)
 rtl/ext/
+quartus/next186_fit/*.sof
+quartus/next186_fit/*.pof
