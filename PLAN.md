@@ -370,6 +370,11 @@ keyboard.**
   position). Confirmed on hardware.
 - Next: SW1 = turbo.
 
+**16-bit transfers 2026-11-24.** xt_core takes bus_wide (Next186 only): a memory cycle at an even
+address moves a word (m_be 11); the BIU prefetches words and does aligned word accesses in one
+cycle. On the OneChipBook: login 1.63 s after kernel start, self-ping 3 ms, 64 KB download 1.09 s
+(60 KB/s), 64 KB SD write 1.53 s. 10.9k LEs (90%).
+
 **CPU cache 2026-11-24.** `rtl/cache.v`: 8 KB direct-mapped, 8-byte lines, write-through,
 between xt_core and the arbiter (both CPUs); line fills are 4-word SDRAM bursts (new burst mode in
 sdram.v, `sim/mem/tb_sdram_burst.v`); the bridge's SDRAM writes invalidate their lines (snoop).

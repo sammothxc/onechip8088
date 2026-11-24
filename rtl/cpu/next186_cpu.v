@@ -14,9 +14,11 @@
 // to xt_core) runs every clock.
 //
 // The bus (as cpu86): hold bus_req with addr/we/io/inta/second/wdata until bus_ack pulses; read
-// data comes with bus_ack. One byte per cycle: a word is two cycles (I/O words too, port and port
-// + 1, as on an 8-bit ISA bus), an interrupt acknowledge two INTA cycles (vector on the second).
-// Instruction bytes are prefetched into an 8-byte queue whenever no data access is waiting.
+// data comes with bus_ack. Memory at an even address moves a word per cycle (bus_wide, the high
+// byte on bus_wdata_hi / bus_rdata_hi): instruction prefetch and aligned word accesses. Odd
+// words, I/O words (port and port + 1, as on an 8-bit ISA bus) and byte accesses go byte by
+// byte; an interrupt acknowledge is two INTA cycles (vector on the second). Instruction bytes
+// are prefetched into the queue whenever no data access is waiting.
 //
 // Not used: turbo and cc_div (no 8088-timing mode), LOCK. Addresses wrap at 1 MB (A20 off).
 // dbg_cs/dbg_ip report the linear instruction address as segment:offset (IADDR / 16, IADDR % 16).
@@ -37,6 +39,9 @@ module next186_cpu (
     output reg  [7:0]  bus_wdata,
     input  wire        bus_ack,
     input  wire [7:0]  bus_rdata,
+    output reg         bus_wide,            // a 16-bit memory cycle (even address)
+    output reg  [7:0]  bus_wdata_hi,
+    input  wire [7:0]  bus_rdata_hi,
 
     output wire [15:0] dbg_cs,
     output wire [15:0] dbg_ip
@@ -89,8 +94,10 @@ module next186_cpu (
 
     reg         cyc_op;                     // the bus cycle in flight is the op's (else a fetch)
     reg  [19:0] f_addr;                     // address of a fetch in flight
-    reg         got;                        // (fast) a bus cycle finished: got_data
-    reg  [7:0]  got_data;
+    reg         f_wide;                     // ... and whether it brings two bytes
+    reg         op_wide;                    // the data access is one 16-bit cycle
+    reg         got;                        // (fast) a bus cycle finished: got_data(_hi)
+    reg  [7:0]  got_data, got_hi;
 
     // ------------------------------------------------------------------ the step's readiness
     // (Nothing here compares IADDR: it comes late out of the core's ALU.)
@@ -111,6 +118,7 @@ module next186_cpu (
             qn <= 5'd0; qbase <= 20'hFFFF0; fresh <= 1'b1; rl <= 1'b0;
             op_busy <= 1'b0; op_done <= 1'b0; got <= 1'b0;
             bus_req <= 1'b0; bus_we <= 1'b0; bus_io <= 1'b0; bus_inta <= 1'b0; bus_second <= 1'b0;
+            bus_wide <= 1'b0;
             din <= 16'h0000;
         end else begin
             // ---- fast: the bus handshake
@@ -118,6 +126,7 @@ module next186_cpu (
                 bus_req  <= 1'b0;
                 got      <= 1'b1;
                 got_data <= bus_rdata;
+                got_hi   <= bus_rdata_hi;
             end
 
             // ---- slow
@@ -131,6 +140,10 @@ module next186_cpu (
                 if (got && !cyc_op && f_addr == qbase + {15'd0, qn} && qn != 5'd16) begin
                     nq[qn] = got_data;                          // (a stale fetch doesn't match)
                     nqn    = qn + 5'd1;
+                    if (f_wide && qn != 5'd15) begin
+                        nq[qn + 5'd1] = got_hi;
+                        nqn = qn + 5'd2;
+                    end
                 end
                 if (jump && !rl && !ce) begin                   // a jump: restart at the target
                     qbase <= IADDR[19:0];
@@ -155,7 +168,9 @@ module next186_cpu (
 
                 // the step's data access: its byte(s) arrive, it completes with CE, it starts
                 if (got && cyc_op) begin
-                    if (op_inta) begin
+                    if (op_wide) begin
+                        din <= {got_hi, got_data}; op_done <= 1'b1; op_busy <= 1'b0;
+                    end else if (op_inta) begin
                         if (!op_k) op_k <= 1'b1;
                         else begin din <= {8'h00, got_data}; op_done <= 1'b1; op_busy <= 1'b0; end
                     end else if (!op_k) begin
@@ -174,6 +189,7 @@ module next186_cpu (
                     op_io    <= IORQ & !INTA;
                     op_wr    <= WR & !INTA;
                     op_word  <= WORD & !INTA;
+                    op_wide  <= WORD & !INTA & !IORQ & !ADDR[0];
                     op_addr  <= IORQ ? {4'd0, ADDR[15:0]} : ADDR[19:0];
                     op_wdata <= DOUT;
                     op_k     <= 1'b0;
@@ -183,7 +199,8 @@ module next186_cpu (
                 busy = bus_req && !bus_ack;
                 if (got) got <= 1'b0;
                 if (!busy && !(bus_req && bus_ack)) begin
-                    if (op_busy && !op_done && !(got && cyc_op && (op_inta ? op_k : (!op_word || op_k)))) begin
+                    if (op_busy && !op_done &&
+                        !(got && cyc_op && (op_inta ? op_k : (op_wide || !op_word || op_k)))) begin
                         // (the op's next byte: op_k as it will be after this edge)
                         bus_req    <= 1'b1;
                         cyc_op     <= 1'b1;
@@ -194,12 +211,16 @@ module next186_cpu (
                         bus_addr   <= op_io ? {4'd0, op_addr[15:0] + {15'd0, op_k || (got && cyc_op)}}
                                             : op_addr + {19'd0, op_k || (got && cyc_op)};
                         bus_wdata  <= (op_k || (got && cyc_op)) ? op_wdata[15:8] : op_wdata[7:0];
+                        bus_wdata_hi <= op_wdata[15:8];
+                        bus_wide   <= op_wide;
                     end else if (nqn != 5'd16 && !(jump && !rl)) begin
                         bus_req    <= 1'b1;
                         cyc_op     <= 1'b0;
                         bus_inta   <= 1'b0; bus_second <= 1'b0; bus_io <= 1'b0; bus_we <= 1'b0;
                         bus_addr   <= nqbase;
                         f_addr     <= nqbase;
+                        bus_wide   <= !nqbase[0] && nqn <= 5'd14;      // a word when it fits
+                        f_wide     <= !nqbase[0] && nqn <= 5'd14;
                     end
                 end
             end

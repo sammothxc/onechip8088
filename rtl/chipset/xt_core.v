@@ -98,6 +98,11 @@ module xt_core (
     wire [19:0] bus_addr;
     wire [7:0]  bus_wdata;
     reg  [7:0]  bus_rdata;
+    // 16-bit transfers (Next186 only): bus_wide with an even address moves a whole word in one
+    // memory cycle, the high byte on bus_wdata_hi / bus_rdata_hi. I/O and INTA stay byte-wide.
+    wire        bus_wide;
+    wire [7:0]  bus_wdata_hi;
+    reg  [7:0]  bus_rdata_hi;
     reg         ack_r;
     wire        intr;
     assign bus_ack = ack_r;
@@ -124,9 +129,19 @@ module xt_core (
         .bus_wdata  (bus_wdata),
         .bus_ack    (bus_ack),
         .bus_rdata  (bus_rdata),
+`ifdef CPU_NEXT186
+        .bus_wide     (bus_wide),
+        .bus_wdata_hi (bus_wdata_hi),
+        .bus_rdata_hi (bus_rdata_hi),
+`endif
         .dbg_cs     (dbg_cs),
         .dbg_ip     (dbg_ip)
     );
+
+`ifndef CPU_NEXT186
+    assign bus_wide     = 1'b0;                 // MCL86: one byte per cycle, as an 8088
+    assign bus_wdata_hi = 8'h00;
+`endif
 
     // ---------------------------------------------------------------- I/O decode
     wire [15:0] ioa = bus_addr[15:0];
@@ -290,15 +305,18 @@ module xt_core (
                         m_space <= (is_boot && !bus_we) ? 8'd4 : 8'd0;
                         m_addr  <= (is_boot && !bus_we) ? {15'd0, bus_addr[9:1]} :
                                    {5'd0, bus_addr[19:1]};
-                        m_wdata <= {bus_wdata, bus_wdata};
-                        m_be    <= bus_addr[0] ? 2'b10 : 2'b01;
+                        m_wdata <= (bus_wide && !bus_addr[0]) ? {bus_wdata_hi, bus_wdata}
+                                                              : {bus_wdata, bus_wdata};
+                        m_be    <= (bus_wide && !bus_addr[0]) ? 2'b11 :
+                                   bus_addr[0] ? 2'b10 : 2'b01;
                         xs      <= X_MEM;
                     end
                 end
             X_MEM:
                 if (m_ack) begin
                     m_req     <= 1'b0;
-                    bus_rdata <= m_be[1] ? m_rdata[15:8] : m_rdata[7:0];
+                    bus_rdata    <= (m_be == 2'b10) ? m_rdata[15:8] : m_rdata[7:0];
+                    bus_rdata_hi <= m_rdata[15:8];
                     ack_r     <= 1'b1;
                     xs        <= X_IDLE;
                 end
