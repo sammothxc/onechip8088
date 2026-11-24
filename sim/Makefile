@@ -95,7 +95,7 @@ vxt: build/vxt/vxt build/bios.hex build/linkdisk.hex build/disk.img
 
 # Whole SoC (rtl/soc.v) with the SDRAM model, playing the host over the link (Verilator)
 SOC_SRC := sys/tb_soc.v sys_pll_sim.v sdram_model.v sdcard_model.v $(RTL)/soc.v $(RTL)/uart_rx.v $(RTL)/uart_tx.v \
-           $(RTL)/crc16.v $(RTL)/link_rx.v $(RTL)/link_tx.v $(RTL)/bridge.v $(RTL)/sdram.v $(RTL)/cache.v \
+           $(RTL)/crc16.v $(RTL)/link_rx.v $(RTL)/link_tx.v $(RTL)/bridge.v $(RTL)/sdram.v $(RTL)/cache.v $(RTL)/sd_dma.v \
            $(RTL)/spi_master.v $(RTL)/ps2_rx.v $(RTL)/kbd_xlat.v $(RTL)/video/timing.v \
            $(RTL)/video/cga_text.v $(RTL)/net/ne2k.v $(RTL)/chipset/xt_core.v \
            $(RTL)/chipset/pic8259.v $(RTL)/chipset/pit8253.v $(RTL)/chipset/ppi_xt.v \

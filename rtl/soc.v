@@ -230,8 +230,12 @@ module soc #(
     reg  [7:0]  cspi_div, cspi_tx;
     reg         cspi_cs, cspi_start;
     wire        own_cpu = cpu_run;
+    wire        dma_busy, dma_spi_start;
+    wire [7:0]  dma_spi_tx;
+    wire        c_start = dma_busy ? dma_spi_start : cspi_start;     // the CPU side: its port or
+    wire [7:0]  c_tx    = dma_busy ? dma_spi_tx    : cspi_tx;        // its DMA engine
     spi_master spi (.clk (clk), .rst_n (~rst), .clk_div (own_cpu ? cspi_div : spi_div),
-                    .start (own_cpu ? cspi_start : spi_start), .tx (own_cpu ? cspi_tx : spi_tx),
+                    .start (own_cpu ? c_start : spi_start), .tx (own_cpu ? c_tx : spi_tx),
                     .rx (spi_rx), .busy (spi_busy), .done (spi_done),
                     .sclk (sd_clk), .mosi (sd_mosi), .miso (sd_miso));
     assign sd_cs_n = ~(own_cpu ? cspi_cs : spi_cs);
@@ -326,6 +330,7 @@ module soc #(
     //   2C2  SPI clock divider (SCLK = 42.95 MHz / (2 x n)); 54 = 398 kHz, 2 = 10.7 MHz
     //   2C3  bit 0 boot ROM overlay (power-up 1; writing 0 hands FFC00-FFFFF back to SDRAM and
     //        write-protects C0000-FFFFF);  read: bit 0 overlay
+    //   2C8-2CB  SD DMA (rtl/sd_dma.v): address, then 1 = card -> memory, 2 = memory -> card
     //   2C5  read: the DIP switches (bit 0 = SW1; ON = 1). SW1: turbo (planned); SW2: 128x48
     //        text at boot (fw/sdrom.asm); SW3 is the LCD scaler's scanline switch, not ours;
     //        SW4 (read by the display directly): 80x25 stretched to 960x750.
@@ -340,6 +345,7 @@ module soc #(
             4'd2: dev_dout = cspi_div;
             4'd3: dev_dout = {7'd0, boot_overlay};
             4'd5: dev_dout = dip_s;
+            4'd11: dev_dout = {7'd0, dma_busy};     // 2CBh: SD DMA busy
             default: dev_dout = 8'hFF;
         endcase
     end
@@ -382,19 +388,25 @@ module soc #(
     // Three masters with the same hold-until-ack protocol: the CPU and the bridge (the one not
     // served last wins a tie), and the video row fetcher, which takes every other slot at most
     // when others are waiting (a row of 128 words then takes ~55 us of its 331 us).
-    localparam G_NONE = 3'd0, G_CPU = 3'd1, G_BR = 3'd2, G_VID = 3'd3, G_NIC = 3'd4;
+    localparam G_NONE = 3'd0, G_CPU = 3'd1, G_BR = 3'd2, G_VID = 3'd3, G_NIC = 3'd4, G_DMA = 3'd5;
     reg  [2:0] grant;
     reg        last_cpu, last_vid, last_nic;
     wire       mack;
     wire       vf_req;
+    wire        d_mreq, d_mwe, d_mack;
+    wire [23:0] d_maddr;
+    wire [15:0] d_mwdata;
+    wire [1:0]  d_mbe;
     wire [13:0] vf_addr;
     always @(posedge clk) begin
         if (rst) begin
             grant <= G_NONE; last_cpu <= 1'b0; last_vid <= 1'b0; last_nic <= 1'b0;
         end else case (grant)
             G_NONE:
-                if (vf_req && (!last_vid || !(c_mreq || b_mreq || n_mreq))) begin
+                if (vf_req && (!last_vid || !(c_mreq || b_mreq || n_mreq || d_mreq))) begin
                     grant <= G_VID; last_vid <= 1'b1;
+                end else if (d_mreq) begin                  // SD DMA: one access per ~45 clocks
+                    grant <= G_DMA; last_vid <= 1'b0;
                 end else if (n_mreq && (!last_nic || !(c_mreq || b_mreq))) begin
                     grant <= G_NIC; last_nic <= 1'b1; last_vid <= 1'b0;
                 end else if (c_mreq && (!b_mreq || !last_cpu)) begin
@@ -409,19 +421,31 @@ module soc #(
     wire        use_cpu = (grant == G_CPU);
     wire        use_vid = (grant == G_VID);
     wire        use_nic = (grant == G_NIC);
+    wire        use_dma = (grant == G_DMA);
     wire        mreq    = use_cpu ? c_mreq : (grant == G_BR) ? b_mreq : use_vid ? vf_req :
-                          use_nic ? n_mreq : 1'b0;
-    wire        mwe     = use_cpu ? c_mwe    : use_vid ? 1'b0  : use_nic ? n_mwe : b_mwe;
+                          use_nic ? n_mreq : use_dma ? d_mreq : 1'b0;
+    wire        mwe     = use_cpu ? c_mwe    : use_vid ? 1'b0  : use_nic ? n_mwe : use_dma ? d_mwe : b_mwe;
     // the bridge's space 1 (video memory) is SDRAM at B8000: word 5C000h + offset
-    wire [7:0]  mspace  = use_cpu ? c_mspace : use_vid ? 8'd1  : use_nic ? 8'd0 : b_mspace;
-    wire [23:0] maddr   = use_cpu ? c_maddr  : use_vid ? {10'd0, vf_addr} : use_nic ? n_maddr : b_maddr;
-    wire [15:0] mwdata  = use_cpu ? c_mwdata : use_nic ? n_mwdata : b_mwdata;
-    wire [1:0]  mbe     = use_cpu ? c_mbe    : use_vid ? 2'b11 : use_nic ? n_mbe : b_mbe;
+    wire [7:0]  mspace  = use_cpu ? c_mspace : use_vid ? 8'd1  : (use_nic || use_dma) ? 8'd0 : b_mspace;
+    wire [23:0] maddr   = use_cpu ? c_maddr  : use_vid ? {10'd0, vf_addr} : use_nic ? n_maddr :
+                          use_dma ? d_maddr : b_maddr;
+    wire [15:0] mwdata  = use_cpu ? c_mwdata : use_nic ? n_mwdata : use_dma ? d_mwdata : b_mwdata;
+    wire [1:0]  mbe     = use_cpu ? c_mbe    : use_vid ? 2'b11 : use_nic ? n_mbe : use_dma ? d_mbe : b_mbe;
     assign c_mack = mack && use_cpu;
 
     assign b_mack = mack && (grant == G_BR);
     wire   vf_ack = mack && use_vid;
     assign n_mack = mack && use_nic;
+
+    // ---------------------------------------------------------------- SD DMA (2C8h-2CBh)
+    sd_dma sddma (
+        .clk (clk), .rst (cpu_rst),
+        .wr (dev_wr && dev_a[3:2] == 2'b10), .a (dev_a[1:0]), .din (dev_din), .busy (dma_busy),
+        .spi_start (dma_spi_start), .spi_tx (dma_spi_tx), .spi_done (spi_done), .spi_rx (spi_rx),
+        .m_req (d_mreq), .m_we (d_mwe), .m_addr (d_maddr), .m_wdata (d_mwdata), .m_be (d_mbe),
+        .m_ack (d_mack), .m_rdata (mrdata)
+    );
+    assign d_mack = mack && use_dma;
 
     // ---------------------------------------------------------------- SDRAM
     wire        sel_sd = (mspace == 8'd0) || (mspace == 8'd1);
@@ -441,9 +465,12 @@ module soc #(
     );
 
     // ---------------------------------------------------------------- CPU cache
+    // Next186 only: MCL86's microcode already takes 31 block RAMs (and MCL86 is microcode-bound,
+    // so a cache gains it little); its build connects xt_core to the arbiter directly.
     // 8 KB between xt_core and the arbiter (rtl/cache.v). Line fills are SDRAM bursts; the
     // bridge's SDRAM writes (link disk, host loads) invalidate the lines they touch.
     wire [31:0] cache_hits, cache_misses;
+`ifdef CPU_NEXT186
     cache cpu_cache (
         .clk (clk), .rst (cpu_rst),
         .c_req (x_mreq), .c_we (x_mwe), .c_space (x_mspace), .c_addr (x_maddr),
@@ -451,9 +478,15 @@ module soc #(
         .m_req (c_mreq), .m_we (c_mwe), .m_space (c_mspace), .m_addr (c_maddr),
         .m_wdata (c_mwdata), .m_be (c_mbe), .m_burst (c_mburst), .m_ack (c_mack),
         .m_rdata (mrdata), .m_rvalid (sd_rvalid && use_cpu), .m_rword (sd_rword),
-        .snoop_we (mack && grant == G_BR && mwe && sel_sd), .snoop_addr (sd_addr),
+        .snoop_we (mack && (grant == G_BR || grant == G_DMA) && mwe && sel_sd), .snoop_addr (sd_addr),
         .hits (cache_hits), .misses (cache_misses)
     );
+`else
+    assign c_mreq = x_mreq;   assign c_mwe = x_mwe;     assign c_mspace = x_mspace;
+    assign c_maddr = x_maddr; assign c_mwdata = x_mwdata; assign c_mbe = x_mbe;
+    assign c_mburst = 1'b0;   assign x_mack = c_mack;   assign x_mrdata = mrdata;
+    assign cache_hits = 32'd0; assign cache_misses = 32'd0;
+`endif
 
     // ---------------------------------------------------------------- boot ROM, video and board registers
     reg         l_busy, l_ack;

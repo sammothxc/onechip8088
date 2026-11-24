@@ -1,8 +1,8 @@
 // Behavioral SD card in SPI mode (mode 0: sample MOSI on SCLK rising, change MISO on falling).
 //
 // Commands: CMD0, CMD8 (v2 card), CMD55 + ACMD41 (ready after two tries), CMD58 (OCR with CCS =
-// SDHC), CMD16, CMD17 (single block read), CMD24 (single block write). Others answer R1 = 04
-// (illegal). SDHC=1: block addresses; SDHC=0: byte addresses (SDSC).
+// SDHC), CMD16, CMD17/CMD18 (single/multiple block read; CMD12 stops), CMD24/CMD25 (single/
+// multiple block write: FEh / FCh tokens, FDh stops). Others answer R1 = 04 (illegal). SDHC=1: block addresses; SDHC=0: byte addresses (SDSC).
 // The image is mem[0..]; testbenches fill it with $fread. Unwritten sectors read as zero.
 `timescale 1ns/1ps
 module sdcard_model #(
@@ -20,7 +20,7 @@ module sdcard_model #(
     reg [7:0] rx;
     integer   bitn = 0;
     reg [7:0] tx = 8'hFF;
-    reg [7:0] q [0:1023];                   // bytes queued to send
+    reg [7:0] q [0:4095];                   // bytes queued to send (a multi-block read keeps 2 blocks)
     integer   qh = 0, qt = 0;
     reg [7:0] cmd [0:5];
     integer   cn = 0;
@@ -28,11 +28,24 @@ module sdcard_model #(
     integer   acmd41_tries = 0;
     // write state
     integer   wstate = 0, wn = 0, waddr = 0;
+    reg       mwrite = 0, mread = 0;
+    integer   raddr = 0;
+    integer   mreads = 0, mwrites = 0;          // multi-block commands seen
+
+    task push_block(input integer a);           // a data block as a read sends it
+        integer k;
+        begin
+            push(8'hFF); push(8'hFE);
+            for (k = 0; k < 512; k = k + 1) push((a + k < BYTES) ? mem[a + k] : 8'h00);
+            push(8'h12); push(8'h34);
+            reads = reads + 1;
+        end
+    endtask
 
     initial miso = 1'b1;
 
     task push(input [7:0] b);
-        begin q[qt % 1024] = b; qt = qt + 1; end
+        begin q[qt % 4096] = b; qt = qt + 1; end
     endtask
 
     function [31:0] arg;
@@ -72,10 +85,24 @@ module sdcard_model #(
                         push(8'h12); push(8'h34);   // CRC (not checked in SPI mode)
                         reads = reads + 1;
                     end
-                    6'd24: begin
-                        waddr = SDHC ? arg(0) * 512 : arg(0);
+                    6'd24, 6'd25: begin
+                        waddr  = SDHC ? arg(0) * 512 : arg(0);
+                        mwrite = (c == 6'd25);
+                        if (mwrite) mwrites = mwrites + 1;
                         push(8'h00);
                         wstate = 1;
+                    end
+                    6'd18: begin                        // blocks follow until CMD12
+                        raddr = SDHC ? arg(0) * 512 : arg(0);
+                        push(8'h00);
+                        push_block(raddr); raddr = raddr + 512;
+                        mread = 1;
+                        mreads = mreads + 1;
+                    end
+                    6'd12: begin                        // stop: a stuff byte, R1, busy
+                        mread = 0;
+                        qh = qt;
+                        push(8'hFF); push(8'h00); push(8'h00); push(8'h00);
                     end
                     default: push(8'h04);
                 endcase
@@ -85,16 +112,24 @@ module sdcard_model #(
 
     task got_byte(input [7:0] b);
         begin
-            if (wstate == 1) begin                      // waiting for the data token
-                if (b == 8'hFE) begin wstate = 2; wn = 0; end
+            if (mread && qt - qh < 520) begin           // keep a multi-block read flowing
+                push_block(raddr); raddr = raddr + 512;
+            end
+            if (wstate == 1) begin                      // waiting for a data token
+                if (b == 8'hFE || (mwrite && b == 8'hFC)) begin wstate = 2; wn = 0; end
+                else if (mwrite && b == 8'hFD) begin    // stop: busy a moment
+                    push(8'h00); push(8'h00);
+                    mwrite = 0; wstate = 0;
+                end
             end else if (wstate == 2) begin             // data, then 2 CRC bytes
                 if (wn < 512 && waddr + wn < BYTES) mem[waddr + wn] = b;
                 wn = wn + 1;
                 if (wn == 514) begin
                     push(8'h05);                        // data accepted
                     push(8'h00); push(8'h00); push(8'h00); push(8'h00);   // busy
-                    wstate = 0;
                     writes = writes + 1;
+                    if (mwrite) begin wstate = 1; waddr = waddr + 512; end
+                    else wstate = 0;
                 end
             end else if (cn == 0) begin
                 if (b[7:6] == 2'b01) begin cmd[0] = b; cn = 1; end
@@ -117,7 +152,7 @@ module sdcard_model #(
 
     always @(negedge sclk) if (!cs_n) begin
         if (bitn == 0) begin
-            if (qh != qt) begin tx = q[qh % 1024]; qh = qh + 1; end
+            if (qh != qt) begin tx = q[qh % 4096]; qh = qh + 1; end
             else tx = 8'hFF;
             miso = tx[7];
         end else
@@ -129,7 +164,7 @@ module sdcard_model #(
     always @(posedge cs_n) begin bitn = 0; miso = 1'b1; qh = qt; end   // a real card drops it
     always @(negedge cs_n) begin
         bitn = 0;
-        if (qh != qt) begin tx = q[qh % 1024]; qh = qh + 1; end else tx = 8'hFF;
+        if (qh != qt) begin tx = q[qh % 4096]; qh = qh + 1; end else tx = 8'hFF;
         miso = tx[7];
     end
 endmodule

@@ -27,6 +27,7 @@ SPI_DATA        equ     2C0h
 SPI_CTL         equ     2C1h
 SPI_DIV         equ     2C2h
 SPI_AUTO        equ     2C4h            ; read: last byte, and clock the next
+SD_DMA          equ     2C8h            ; 2C8h-2CAh address, 2CBh 1 = card -> memory, 2 = memory -> card
 DIV_SLOW        equ     54
 DIV_FAST        equ     2
 HCS             equ     04F0h           ; 0000:04F0 = 0040:00F0
@@ -307,6 +308,18 @@ fn_rw:
         mov     cx, si
         xor     ch, ch                          ; CX = sectors
         jcxz    .done
+        cmp     cx, 1
+        je      .next
+        push    cx                              ; several: one multi-block command
+        mov     cx, si
+        cmp     ch, 03h
+        pop     cx
+        je      .mw
+        call    sd_read_multi
+        jnc     .done
+        jmp     .next                           ; (failed: sector by sector, with retries)
+.mw:    call    sd_write_multi
+        jnc     .done
 .next:  push    cx
         mov     cx, si
         cmp     ch, 03h
@@ -536,6 +549,169 @@ sd_read_retry:
 .ok:    pop     si
         ret
 
+; sd_read_multi: CX (> 1) sectors from LBA DX:AX to ES:BX (BX < 16) with one CMD18, then CMD12.
+; CF on error (the caller then goes sector by sector). Keeps AX, BX, CX, DX, ES. DS = 0.
+sd_read_multi:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    es
+        mov     si, cx                          ; sectors left
+        mov     di, bx                          ; DMA offset
+        call    sd_addr
+        call    cs_on
+        mov     ax, 0FF12h                      ; CMD18
+        call    sd_cmd
+        or      al, al
+        jnz     .err
+.sec:   xor     cx, cx                          ; wait for this block's data token
+.t:     call    spi_ff
+        cmp     al, 0FEh
+        je      .data
+        loop    .t
+        jmp     .err
+.data:  mov     al, 1                           ; DMA: 512 bytes into ES:DI
+        call    dma_go
+        call    spi_ff                          ; CRC
+        call    spi_ff
+        mov     ax, es
+        add     ax, 32
+        mov     es, ax
+        dec     si
+        jnz     .sec
+        call    rd_stop
+        call    cs_off
+        clc
+        jmp     .out
+.err:   call    rd_stop
+        call    cs_off
+        stc
+.out:   pop     es
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+; rd_stop: CMD12 (stop a multi-block read), then wait while the card is busy. Clobbers AX, BX, CX, DX.
+rd_stop:
+        xor     dx, dx
+        xor     bx, bx
+        mov     ax, 0FF0Ch                      ; CMD12
+        call    sd_cmd
+        call    spi_ff                          ; (a stuff byte may have come first)
+        mov     cx, 0
+.b:     call    spi_ff
+        cmp     al, 0FFh
+        je      .x
+        loop    .b
+.x:     ret
+
+; sd_write_multi: CX (> 1) sectors from ES:BX (BX < 16) to LBA DX:AX with one CMD25. CF on
+; error (the caller then goes sector by sector). Keeps AX, BX, CX, DX, ES. DS = 0.
+sd_write_multi:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    es
+        mov     si, cx
+        mov     di, bx
+        call    sd_addr
+        call    cs_on
+        mov     ax, 0FF19h                      ; CMD25
+        call    sd_cmd
+        or      al, al
+        jnz     .err
+.sec:   call    spi_ff                          ; gap
+        mov     al, 0FCh                        ; multi-block data token
+        call    spi
+        mov     al, 2                           ; DMA: 512 bytes from ES:DI
+        call    dma_go
+        call    spi_ff                          ; CRC (ignored in SPI mode)
+        call    spi_ff
+        call    spi_ff                          ; data response
+        and     al, 1Fh
+        cmp     al, 05h
+        jne     .err
+        call    wr_busy
+        mov     ax, es
+        add     ax, 32
+        mov     es, ax
+        dec     si
+        jnz     .sec
+        mov     al, 0FDh                        ; stop token
+        call    spi
+        call    spi_ff
+        call    wr_busy
+        call    cs_off
+        clc
+        jmp     .out
+.err:   mov     al, 0FDh
+        call    spi
+        call    spi_ff
+        call    wr_busy
+        call    cs_off
+        stc
+.out:   pop     es
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+; wr_busy: wait while the card holds MISO low (programming). Clobbers AL.
+wr_busy:
+.b:     call    spi_ff
+        or      al, al
+        jz      .b
+        ret
+
+; dma_go: AL = 1 (card -> memory) or 2 (memory -> card) for the 512 bytes at ES:DI, by the SD
+; DMA engine (rtl/sd_dma.v); returns when it's done. Keeps everything but AL.
+dma_go: push    ax
+        push    bx
+        push    cx
+        push    dx
+        mov     bl, al                  ; the command
+        mov     dx, es                  ; physical address = ES * 16 + DI, 20 bits: CL:DX
+        mov     cl, 4
+        rol     dx, cl
+        mov     cx, dx
+        and     dx, 0FFF0h
+        and     cx, 000Fh
+        add     dx, di
+        adc     cx, 0
+        mov     ax, dx
+        mov     dx, SD_DMA
+        out     dx, al                  ; 2C8h: bits 7:0
+        inc     dx
+        mov     al, ah
+        out     dx, al                  ; 2C9h: bits 15:8
+        inc     dx
+        mov     al, cl
+        out     dx, al                  ; 2CAh: bits 19:16
+        inc     dx
+        mov     al, bl
+        out     dx, al                  ; 2CBh: go
+.w:     in      al, dx
+        test    al, 1
+        jnz     .w
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
 ; sd_read: DX:AX = LBA -> ES:BX (512 bytes). CF on error. Keeps AX, BX, CX, DX. DS = 0.
 sd_read:
         push    ax
@@ -556,13 +732,10 @@ sd_read:
         je      .data
         loop    .t
         jmp     .err
-.data:  mov     cx, 512
-        mov     dx, SPI_AUTO
-        in      al, dx                  ; (the token again) and clock in byte 0
-.b:     in      al, dx                  ; byte k, and clock in k+1
-        stosb
-        loop    .b
-        call    spi_ff                  ; CRC (the first byte was clocked by the last IN)
+.data:  mov     al, 1                   ; DMA: the 512 bytes into ES:DI
+        call    dma_go
+        call    spi_ff                  ; CRC
+        call    spi_ff
         call    cs_off
         clc
         jmp     .out
@@ -593,16 +766,11 @@ sd_write:
         call    spi_ff                  ; gap
         mov     al, 0FEh                ; data token
         call    spi
-        push    es
-        pop     ds
-        mov     cx, 512
-        mov     dx, SPI_DATA
-.b:     lodsb
-        out     dx, al                  ; waits while the previous byte shifts
-        loop    .b
-        in      al, dx                  ; let the last one finish
-        xor     ax, ax
-        mov     ds, ax
+        push    di
+        mov     di, si                  ; DMA: the 512 bytes from ES:SI
+        mov     al, 2
+        call    dma_go
+        pop     di
         call    spi_ff                  ; CRC (ignored in SPI mode)
         call    spi_ff
         call    spi_ff                  ; data response

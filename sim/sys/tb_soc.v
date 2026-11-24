@@ -521,9 +521,9 @@ module tb_soc;
             $display("[%0d ms] CPU running from the BIOS", now_ms(0));
         end
         wait (cyc >= ms * 42955);
-        $display("[%0d ms] end; POST %02h, CS:IP %04h:%04h, %0d disk requests, %0d COM1 bytes, %0d polls, SD %0d reads %0d writes, SDRAM violations %0d",
+        $display("[%0d ms] end; POST %02h, CS:IP %04h:%04h, %0d disk requests, %0d COM1 bytes, %0d polls, SD %0d reads %0d writes (%0d/%0d multi), SDRAM violations %0d",
                  now_ms(0), dut.post, dut.cpu_cs, dut.cpu_ip,
-                 reqs, com_bytes, polls, card.reads, card.writes, ram.errors);
+                 reqs, com_bytes, polls, card.reads, card.writes, card.mreads, card.mwrites, ram.errors);
         dump_screen;
         if (bs_on) $display("busstat: %0d clocks running, %0d (%0d%%) with a bus cycle pending; %0d bus cycles (%0d memory), memory: %0d.%01d clocks each",
                             bs_run, bs_wait, $rtoi(100.0 * bs_wait / bs_run), bs_cyc, bs_mem, bs_memwait / bs_mem, (bs_memwait * 10 / bs_mem) % 10);

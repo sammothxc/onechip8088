@@ -370,6 +370,15 @@ keyboard.**
   position). Confirmed on hardware.
 - Next: SW1 = turbo.
 
+**SD speed 2026-11-24.** `rtl/sd_dma.v` moves a 512-byte block between the SPI bus and memory
+(ports 2C8h-2CBh; its writes invalidate the cache like the host's), and the disk ROM uses CMD18/
+CMD25 multi-block transfers for requests of more than one sector (falling back to single sectors
+on an error); `sim/sdcard_model.v` does multi-block too. On the OneChipBook: 64 KB write 1.0 s
+(1.5 s before), 256 KB read 1.49 s (1.6 s). DMA alone gained nothing: Next186's byte loop was
+already as fast. Reads are now bound by ELKS's own per-block path (INT 13h, buffers, copies):
+a native ELKS SD driver would be the next step there. The card firmware now needs the DMA engine:
+both bitstreams have it. The 8 KB cache is Next186-only (MCL86's microcode leaves no room).
+
 **16-bit transfers 2026-11-24.** xt_core takes bus_wide (Next186 only): a memory cycle at an even
 address moves a word (m_be 11); the BIU prefetches words and does aligned word accesses in one
 cycle. On the OneChipBook: login 1.63 s after kernel start, self-ping 3 ms, 64 KB download 1.09 s
