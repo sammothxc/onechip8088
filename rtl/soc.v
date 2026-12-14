@@ -6,7 +6,7 @@
 //                                                 xt_core --+            +-> boot ROM, video and
 //                                        video row fetcher -+                board registers
 //   keyboard MCU -> ps2_rx -> kbd_xlat (set 2 -> 1) -> PPI
-//   SDRAM B8000 -> row fetcher -> line buffer -> cga_text (80x25 or 128x48) -> LCD
+//   SDRAM B8000 -> row fetcher -> line buffer -> cga_text (80x25, 128x48 or 640x200) -> LCD
 //
 // Two ways to start the PC:
 //   standalone: at power-up the CPU starts by itself (once SDRAM is ready) in the 1 KB boot ROM,
@@ -19,9 +19,7 @@
 // registers (space 2). COM1 is link channel 1. The CPU owns the SD card's SPI bus while it runs
 // (ports 2C0h-2C3h); the bridge's SPI operation is for when it's held.
 //
-// LEDs, status mode (physical labels count from 1):
-//   LED1 SDRAM ready  LED2 frame in  LED3 frame out  LED4 bad frame (sticky)  LED5 baud trial
-//   LED6 keystroke  LED7 disk request  LED8 CPU running     LED9 heartbeat
+// LEDs (physical labels count from 1): LED1 Caps Lock, LED2 disk activity; the rest stay off.
 `ifndef BOOTROM_HEX
 `define BOOTROM_HEX "../../rtl/bootrom/sdboot.hex"
 `endif
@@ -292,6 +290,8 @@ module soc #(
     wire [5:0]  crt_cs;
     wire [3:0]  crt_ce;
     wire [1:0]  crt_ctl;
+    wire        crt_gfx;
+    wire [3:0]  crt_fg;
     wire        spk;
     wire [7:0]  xt_post;
     wire [15:0] cpu_cs, cpu_ip;
@@ -370,7 +370,8 @@ module soc #(
         .com_tx_valid (com_tx_valid), .com_tx_data (com_tx_data), .com_tx_ready (ctx_n != 5'd16),
         .com_rx_valid (u_take), .com_rx_data (cq_o), .com_rx_ready (u_rx_ready),
         .crt_start (crt_start), .crt_cursor (crt_cursor), .crt_wide (crt_wide), .crt_cur_start (crt_cs),
-        .crt_cur_end (crt_ce), .crt_ctl (crt_ctl), .vid_vblank (vbl_s[1]), .vid_blank (blk_s[1]),
+        .crt_cur_end (crt_ce), .crt_ctl (crt_ctl), .crt_gfx (crt_gfx), .crt_fg (crt_fg),
+        .vid_vblank (vbl_s[1]), .vid_blank (blk_s[1]),
         .ld_req (ld_req), .ld_cmd (ld_cmd), .ld_lba (ld_lba), .ld_count (ld_count),
         .ld_addr (ld_addr), .ld_done (ld_done), .ld_err (ld_err),
         .dev_cs (dev_cs), .dev_a (dev_a), .dev_wr (dev_wr), .dev_rd (dev_rd), .dev_din (dev_din),
@@ -508,12 +509,13 @@ module soc #(
     reg [8:0] kb_hold;
     wire      kb_pop = l_go && !mwe && mspace == 8'd3 && maddr[7] && mbe[0];
 
-    reg [7:0] led_val, post_host;
-    reg [1:0] led_mode;
+    reg [7:0]  post_host;
+    reg        caps;                        // LED1 (see LEDs below)
+    reg [19:0] hdd_hold;                    // LED2 while non-zero
     wire [7:0] post = cpu_run ? xt_post : post_host;
 
     // Board registers (space 3), word index maddr[7:0] (byte offset = 2 x word):
-    //   0: LED value, LED mode   1: DIP (r), POST   2: kbd waiting, kbd dropped   3: COM1 RX free (r)
+    //   0: LEDs (r): bit 0 Caps Lock, bit 1 disk activity   1: DIP (r), POST   2: kbd waiting, kbd dropped   3: COM1 RX free (r)
     //   4: CPU control (bit 0 run, bit 1 turbo, bit 2 boot ROM overlay), cc_div
     //   8: link disk: status (r: bit 0 request; w: bit 0 done, bit 1 error), command
     //   9-10: LBA   11: count   12-13: buffer address (20 bits)
@@ -524,7 +526,7 @@ module soc #(
         if (maddr[7])
             b_rd = {7'd0, kb_hold[8], kb_hold[7:0]};
         else case (maddr[3:0])
-            4'd0:  b_rd = {6'd0, led_mode, led_val};
+            4'd0:  b_rd = {14'd0, hdd_hold != 20'd0, caps};
             4'd1:  b_rd = {post, dip_s};
             4'd2:  b_rd = {kb_drops, 3'd0, kb_n};
             4'd3:  b_rd = {6'd0, com_free};            // COM1: bytes the host may send now
@@ -545,7 +547,7 @@ module soc #(
         ld_done <= 1'b0;
         if (rst) begin
             kb_w <= 4'd0; kb_r <= 4'd0; kb_n <= 5'd0; kb_drops <= 8'd0; kb_hold <= 9'd0;
-            led_val <= 8'd0; led_mode <= 2'd0; post_host <= 8'd0;
+            post_host <= 8'd0;
             cpu_run <= 1'b1; cpu_turbo <= 1'b1; cpu_ccdiv <= 8'd6; ld_err <= 1'b0;
             boot_overlay <= 1'b1;               // standalone: start in the SD boot ROM
             cspi_div <= 8'd54; cspi_tx <= 8'hFF; cspi_cs <= 1'b0; cspi_start <= 1'b0;
@@ -576,10 +578,6 @@ module soc #(
                 default: ;
             endcase
             if (l_go && mwe && mspace == 8'd3 && !maddr[7]) case (maddr[3:0])
-                4'd0: begin
-                    if (mbe[0]) led_val  <= mwdata[7:0];
-                    if (mbe[1]) led_mode <= mwdata[9:8];
-                end
                 4'd1: if (mbe[1]) post_host <= mwdata[15:8];
                 4'd2: if (mbe[1]) kb_drops <= 8'd0;
                 4'd4: begin
@@ -646,17 +644,22 @@ module soc #(
     assign mrdata = l_ack ? l_rdata : sd_rdata;
 
     // ---------------------------------------------------------------- video row fetcher
-    // On each request from the renderer (a toggle from the pixel clock), copy one text row of
-    // 80 or 128 cells from SDRAM (B8000 + start + row * columns, wrapping in 32 KB) into the
-    // line buffer half for that row's parity.
+    // On each request from the renderer (a toggle from the pixel clock), copy into the line
+    // buffer half for the request's parity:
+    //   text: one row of 80 or 128 cells from B8000 + start + row * columns (wrapping in 32 KB)
+    //   graphics: a pair of lines p, 40 words each from the even and odd banks: words
+    //     bank * 1000h + ((start + p * 40) mod 1000h), to half offsets 0 and 64
+    wire        vid_gfx = cpu_run && crt_gfx;
     wire        fr_tgl;
-    wire [5:0]  fr_row;
+    wire [6:0]  fr_row;
     reg  [2:0]  fr_s;
-    reg         vf_act, vf_half, lb_we;
+    reg         vf_act, vf_half, vf_gfx, vf_bank, lb_we;
     reg  [6:0]  vf_col, vf_last;
     reg  [13:0] vf_a;
+    reg  [11:0] vf_base;
     reg  [7:0]  lb_waddr;
     reg  [15:0] lb_wdata;
+    wire [11:0] vf_gbase = vid_start[11:0] + {fr_row, 5'b0} + {2'b0, fr_row, 3'b0};   // + p * 40
     assign vf_req  = vf_act;
     assign vf_addr = vf_a;
     always @(posedge clk) begin
@@ -664,22 +667,34 @@ module soc #(
         lb_we <= 1'b0;
         if (rst) begin
             vf_act <= 1'b0; vf_col <= 7'd0; vf_last <= 7'd79; vf_half <= 1'b0; vf_a <= 14'd0;
+            vf_gfx <= 1'b0; vf_bank <= 1'b0; vf_base <= 12'd0;
         end else if (!vf_act) begin
             if (fr_s[2] ^ fr_s[1]) begin            // fr_row has been stable for >= 2 clocks
                 vf_act  <= 1'b1;
                 vf_col  <= 7'd0;
                 vf_half <= fr_row[0];
-                vf_last <= vid_wide ? 7'd127 : 7'd79;
-                vf_a    <= vid_start + (vid_wide ? {1'b0, fr_row, 7'b0}
-                                                 : {2'b0, fr_row, 6'b0} + {4'b0, fr_row, 4'b0});
+                vf_gfx  <= vid_gfx;
+                vf_bank <= 1'b0;
+                vf_base <= vf_gbase;
+                vf_last <= vid_gfx ? 7'd39 : vid_wide ? 7'd127 : 7'd79;
+                vf_a    <= vid_gfx  ? {2'b00, vf_gbase} :
+                           vid_start + (vid_wide ? {fr_row, 7'b0}
+                                                 : {1'b0, fr_row, 6'b0} + {3'b0, fr_row, 4'b0});
             end
         end else if (vf_ack) begin
             lb_we    <= 1'b1;
-            lb_waddr <= {vf_half, vf_col};
+            lb_waddr <= vf_gfx ? {vf_half, vf_bank, vf_col[5:0]} : {vf_half, vf_col};
             lb_wdata <= mrdata;
-            vf_a     <= vf_a + 14'd1;
             vf_col   <= vf_col + 7'd1;
-            if (vf_col == vf_last) vf_act <= 1'b0;
+            vf_a     <= vf_gfx ? {1'b0, vf_bank, vf_a[11:0] + 12'd1} : vf_a + 14'd1;
+            if (vf_col == vf_last) begin
+                if (vf_gfx && !vf_bank) begin       // even line done: the odd one, same offset
+                    vf_bank <= 1'b1;
+                    vf_col  <= 7'd0;
+                    vf_a    <= {2'b01, vf_base};
+                end else
+                    vf_act <= 1'b0;
+            end
         end
     end
 
@@ -694,6 +709,8 @@ module soc #(
         .reg_cur_end   (cpu_run ? crt_ce : v_ce),
         .reg_blink     (cpu_run ? crt_ctl[0] : v_ctl[0]),
         .reg_enable    (cpu_run ? crt_ctl[1] : v_ctl[1]),
+        .reg_gfx       (vid_gfx),
+        .reg_fg        (crt_fg),
         .lb_wclk (clk), .lb_we (lb_we), .lb_waddr (lb_waddr), .lb_wdata (lb_wdata),
         .fr_tgl (fr_tgl), .fr_row (fr_row),
         .r (vga_r), .g (vga_g), .b (vga_b), .hsync (vga_hs), .vsync (vga_vs),
@@ -702,26 +719,30 @@ module soc #(
     );
 
     // ---------------------------------------------------------------- LEDs
-    reg [25:0] beat;
-    reg        rx_seen, tx_seen, rx_led, tx_led, bad_seen, kb_seen, kb_led;
+    // LED1 = Caps Lock, tracked from the set-1 bytes the PC takes: it toggles on each Caps Lock
+    // release (3Ah + 80h, not after E0), as ELKS's kbd-scancode driver does, so held-key
+    // repeats don't flip it. Off at reset, like ELKS's own state. (A keyboard in raw mode, or a
+    // byte the translator drops, can leave the LED out of step until the next press.)
+    reg x1_e0;
     always @(posedge clk) begin
-        if (rst) begin
-            beat <= 26'd0; rx_seen <= 1'b0; tx_seen <= 1'b0; rx_led <= 1'b0; tx_led <= 1'b0;
-            bad_seen <= 1'b0; kb_seen <= 1'b0; kb_led <= 1'b0;
-        end else begin
-            beat <= beat + 26'd1;
-            if (frame_ok) rx_seen <= 1'b1;
-            if (tx_last && tx_valid && tx_ready) tx_seen <= 1'b1;
-            if (frame_bad) bad_seen <= 1'b1;
-            if (kb_valid) kb_seen <= 1'b1;
-            if (&beat[21:0]) begin
-                rx_led <= rx_seen; tx_led <= tx_seen; kb_led <= kb_seen;
-                rx_seen <= 1'b0; tx_seen <= 1'b0; kb_seen <= 1'b0;
-            end
+        if (cpu_rst) begin
+            caps <= 1'b0; x1_e0 <= 1'b0;
+        end else if (x1_valid && x1_ready) begin
+            x1_e0 <= (x1_data == 8'hE0);
+            if (x1_data == 8'hBA && !x1_e0) caps <= ~caps;
         end
     end
 
-    wire [7:0] status_leds = {cpu_run, ld_req, kb_led, trial, bad_seen, tx_led, rx_led, mready};
-    assign led  = (led_mode == 2'd1) ? post : (led_mode == 2'd2) ? led_val : status_leds;
-    assign led9 = beat[25];
+    // LED2 = disk activity: SPI traffic with the SD card selected (the CPU's disk ROM, its DMA,
+    // or the host), or a link-disk request waiting; held on for >= 24 ms so one sector shows.
+    always @(posedge clk) begin
+        if (rst)
+            hdd_hold <= 20'd0;
+        else if ((spi_busy && !sd_cs_n) || ld_req)
+            hdd_hold <= 20'hFFFFF;
+        else if (hdd_hold != 20'd0)
+            hdd_hold <= hdd_hold - 20'd1;
+    end
+    assign led  = {6'd0, hdd_hold != 20'd0, caps};
+    assign led9 = 1'b0;
 endmodule

@@ -15,8 +15,7 @@
                                       write text to the screen (CP437; \\xNN escapes work)
   ocb.py cls [--attr 0x07]            clear the screen
   ocb.py keys [--seconds S]           show keystrokes (scan code set 2, decoded) as they arrive
-  ocb.py board                        DIP switches, POST code, LED mode, keyboard FIFO
-  ocb.py leds VALUE|status|post       drive the 8 LEDs from VALUE, or back to status / POST code
+  ocb.py board                        DIP switches, POST code, LEDs (Caps Lock, disk), keyboard FIFO
   ocb.py post VALUE                   set the POST code (the CPU will own it via port 80h)
   ocb.py boot [--disk IMG] [--baud B] load the BIOS and link-disk ROM, start the 8088, serve its
                                       disk from IMG and bridge COM1 to this terminal (soc bitstream)
@@ -726,7 +725,6 @@ def main():
     p.add_argument("--seconds", type=float, default=0)
     p.add_argument("--screen-every", type=float, default=0)
     sub.add_parser("board")
-    p = sub.add_parser("leds"); p.add_argument("value")
     p = sub.add_parser("post"); p.add_argument("value", type=num)
     p = sub.add_parser("sdflash"); p.add_argument("--image")
     p.add_argument("--start", type=num, default=0, help="resume: skip image sectors below this LBA")
@@ -812,15 +810,10 @@ def main():
         br.write(VRAM, bytes([0x20, a.attr]) * (128 * 48))
     elif a.cmd == "board":
         b = br.read(BOARD, 6)
-        mode = {0: "status", 1: "POST code", 2: f"value {b[0]:#04x}"}.get(b[1] & 3, "?")
+        leds = f"Caps Lock {'on' if b[0] & 1 else 'off'}, disk {'on' if b[0] & 2 else 'off'}"
         dips = " ".join(f"SW{i + 1}={'1' if b[2] >> i & 1 else '0'}" for i in range(8))
-        print(f"DIP {b[2]:#04x} ({dips})  POST {b[3]:#04x}  LEDs: {mode}  "
+        print(f"DIP {b[2]:#04x} ({dips})  POST {b[3]:#04x}  LEDs: {leds}  "
               f"keyboard: {b[4]} waiting, {b[5]} dropped")
-    elif a.cmd == "leds":
-        if a.value in ("status", "post"):
-            br.write(BOARD + 1, bytes([0 if a.value == "status" else 1]))
-        else:
-            br.write(BOARD, bytes([num(a.value) & 0xFF, 2]))
     elif a.cmd == "post":
         br.write(BOARD + 3, bytes([a.value & 0xFF]))
     elif a.cmd == "keys":

@@ -106,6 +106,9 @@ init:
 ; wide_text: if DIP SW2 is ON, switch to the 128x48 full-panel text layout: CRTC R1 = 128 and
 ; R6 = 48, BIOS data columns 128 / page size 12288 / rows - 1 = 47 (0040:0084), and move the
 ; 80-column text already on screen into 128-column rows. DS = 0.
+; It also hooks INT 10h (the BIOS's own moves to INT 42h, as an EGA BIOS does it), so that a
+; later text mode set (2 or 3, e.g. a graphics program restoring the console) comes back in
+; 128x48 rather than the BIOS's 80x25.
 wide_text:
         push    ax
         push    bx
@@ -118,14 +121,15 @@ wide_text:
         in      al, dx
         test    al, 02h
         jz      .out
-        mov     dx, 3D4h
-        mov     ax, 8001h               ; R1 = 128
-        out     dx, ax
-        mov     ax, 3006h               ; R6 = 48
-        out     dx, ax
-        mov     word [044Ah], 128
-        mov     word [044Ch], 128 * 48 * 2
-        mov     byte [0484h], 47
+        cli
+        mov     ax, [10h*4]                     ; old INT 10h -> INT 42h
+        mov     [42h*4], ax
+        mov     ax, [10h*4+2]
+        mov     [42h*4+2], ax
+        mov     word [10h*4], int10
+        mov     [10h*4+2], cs
+        sti
+        call    wide_regs
         push    ds
         mov     ax, 0B800h
         mov     ds, ax
@@ -163,6 +167,60 @@ wide_text:
         pop     bx
         pop     ax
         ret
+
+; wide_regs: CRTC and BIOS data for 128x48 (DS = 0)
+wide_regs:
+        push    ax
+        push    dx
+        mov     dx, 3D4h
+        mov     ax, 8001h               ; R1 = 128
+        out     dx, ax
+        mov     ax, 3006h               ; R6 = 48
+        out     dx, ax
+        mov     word [044Ah], 128
+        mov     word [044Ch], 128 * 48 * 2
+        mov     byte [0484h], 47
+        pop     dx
+        pop     ax
+        ret
+
+; INT 10h while in 128x48: everything goes to the BIOS (INT 42h); after a set of mode 2 or 3,
+; back to 128x48, and the whole 128x48 page cleared unless AL bit 7 asked to keep memory.
+int10:  or      ah, ah
+        jz      .set
+        int     42h
+        iret
+.set:   push    ax
+        int     42h
+        pop     ax
+        push    ax
+        push    cx
+        push    di
+        push    ds
+        push    es
+        xor     cx, cx
+        mov     ds, cx
+        mov     cl, [0449h]             ; the mode the BIOS set
+        cmp     cl, 2
+        je      .wide
+        cmp     cl, 3
+        jne     .done
+.wide:  call    wide_regs
+        test    al, 80h
+        jnz     .done
+        mov     cx, 0B800h
+        mov     es, cx
+        xor     di, di
+        mov     cx, 128 * 48
+        mov     ax, 0720h
+        cld
+        rep     stosw
+.done:  pop     es
+        pop     ds
+        pop     di
+        pop     cx
+        pop     ax
+        iret
 
 puts:   cs lodsb
         or      al, al

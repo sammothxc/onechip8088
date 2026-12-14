@@ -67,8 +67,8 @@ Board registers (space 3, byte offsets):
 
 | Offset | Register |
 |---|---|
-| 0 | LED value, shown in LED mode 2 |
-| 1 | LED mode: 0 status (default), 1 POST code, 2 LED value |
+| 0 | soc: LED state, read-only: bit 0 = LED1 (Caps Lock), bit 1 = LED2 (disk activity). probe: LED value, shown in LED mode 2 |
+| 1 | probe only: LED mode: 0 status (default), 1 POST code, 2 LED value |
 | 2 | DIP switches, read-only. A switch that is ON (up) reads 1. Bit 0 = physical SW1 (PIN_53) |
 | 3 | POST code. The CPU will write it through port 80h; the host can write it for now |
 | 6–7 | COM1 receive: bytes the host may send now (read-only; host→COM1 goes through a 512-byte FIFO, and frames that arrive while it's full are lost) |

@@ -56,6 +56,8 @@ module xt_core (
     output wire [5:0]  crt_cur_start,   // 16-line units; bit 5 = off
     output wire [3:0]  crt_cur_end,
     output wire [1:0]  crt_ctl,         // {video on, blink}
+    output wire        crt_gfx,         // mode register bit 1: graphics (shown as 640x200, 1 bpp)
+    output wire [3:0]  crt_fg,          // colour register 3D9h bits 3:0: the graphics foreground
     input  wire        vid_vblank,      // synchronized to clk
     input  wire        vid_blank,       // horizontal or vertical blank
 
@@ -220,7 +222,9 @@ module xt_core (
     assign net_din = bus_wdata;
 
     // ---- CGA: 6845 subset (R1 and R6: R1 > 80 selects the 128x48 layout; R10-R15) plus mode,
-    // colour and status
+    // colour and status. Graphics (mode bit 1) is always shown as 640x200 mono (BIOS mode 6):
+    // foreground = colour register bits 3:0, background black. Modes 4/5 (320x200, 2 bpp) aren't
+    // decoded; they show as mono pixel pairs.
     reg [7:0] r1, r6;                   // horizontal and vertical displayed
     assign crt_wide = (r1 > 8'd80);
     reg [4:0] crtc_idx;
@@ -231,6 +235,8 @@ module xt_core (
     assign crt_cur_start = {r10[5], 1'b0, r10[2:0], 1'b0};
     assign crt_cur_end   = {r11[2:0], 1'b1};
     assign crt_ctl       = {mode_reg[3], mode_reg[5]};
+    assign crt_gfx       = mode_reg[1];
+    assign crt_fg        = colr_reg[3:0];
     wire [7:0] crtc_q = (crtc_idx == 5'd10) ? {1'b0, r10} :
                         (crtc_idx == 5'd11) ? {3'b0, r11} :
                         (crtc_idx == 5'd1)  ? r1 :

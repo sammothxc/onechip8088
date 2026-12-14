@@ -1,15 +1,22 @@
-// CGA-style text renderer on the 1024x768 LCD, 8x16 cells (CP437 font), in one of two layouts:
+// CGA-style renderer on the 1024x768 LCD. Text: 8x16 cells (CP437 font), in one of two layouts:
 //   reg_wide = 0: 80x25, 640x400 centred (192 px left and right, 184 px top and bottom)
 //   reg_wide = 1: 128x48, the whole panel
 //   reg_wide = 0 and reg_stretch = 1: 80x25 in 12x30 cells, 960x750 at (32, 9): the 8x16 font
 //     scaled by nearest neighbour (font columns 2,1,2,1,.. pixels wide; rows 7 and 15 single
 //     height, the rest doubled)
+// Graphics (reg_gfx, CGA 640x200 at 1 bpp, BIOS mode 6) uses the 80x25 grid: each text cell is
+// one byte of 8 pixels across and 8 graphics lines down, graphics line = row * 8 + font row / 2.
+// So 640x200 is line-doubled to 640x400, or stretched with the text to 960x750 (reg_stretch).
+// Pixels are reg_fg on black; reg_wide is ignored.
 //
-// Cells come from a 256-word line buffer: two halves of 128 cells, for even and odd text rows.
+// Cells come from a 256-word line buffer: two halves of 128 words, for even and odd text rows.
 // The buffer is filled on the system clock (lb_*) by a fetcher that copies rows out of SDRAM.
 // This module asks for them: fr_tgl toggles with fr_row = the row wanted, once in vertical
 // blanking for row 0, and at the start of each row r for row r + 1, so a row has a whole
 // 16-line row time (331 us) to arrive in the half that isn't on screen.
+// In graphics the unit is a pair of graphics lines (0-99): 40 words of the even line (B8000
+// bank) at half offset 0, 40 of the odd line (BA000 bank) at offset 64. A pair is 4 LCD lines
+// (83 us), or 7-8 when stretched.
 //
 // Runs entirely on the pixel clock. The register inputs (start, cursor, shape, control) come from
 // the system clock and are quasi-static. They are synchronized here and may tear for a frame when
@@ -41,13 +48,16 @@ module cga_text (
     input  wire [3:0]  reg_cur_end,         // last cursor scanline
     input  wire        reg_blink,           // attribute bit 7 = blink (1) or bright background (0)
     input  wire        reg_enable,          // 0: blank the text area
+    input  wire        reg_gfx,             // 640x200 graphics
+    input  wire [3:0]  reg_fg,              // graphics foreground colour
 
     input  wire        lb_wclk,             // line buffer write port (system clock)
     input  wire        lb_we,
     input  wire [7:0]  lb_waddr,            // {row[0], column}
     input  wire [15:0] lb_wdata,            // {attribute, character}
     output reg         fr_tgl,              // row fetch request (pixel clock; fr_row is held
-    output reg  [5:0]  fr_row,              // until the next request, >= 16 lines later)
+    output reg  [6:0]  fr_row,              // until the next request, >= 4 lines later):
+                                            //   text row, or graphics line pair
 
     output reg  [5:0]  r,
     output reg  [5:0]  g,
@@ -67,11 +77,16 @@ module cga_text (
     reg [4:0]  s_cs0,     s_cs;
     reg [3:0]  s_ce0,     s_ce;
     reg [1:0]  s_ctl0,    s_ctl;
+    reg        s_gfx0,    s_gfx;
+    reg [3:0]  s_fg0,     s_fg;
     always @(posedge pclk) begin
         s_start0  <= reg_start;     s_start  <= s_start0;
         s_cursor0 <= reg_cursor;    s_cursor <= s_cursor0;
-        s_wide0   <= reg_wide;      s_wide   <= s_wide0;
-        s_str0    <= reg_stretch && !reg_wide;
+        s_wide0   <= reg_wide && !reg_gfx;
+        s_wide    <= s_wide0;
+        s_str0    <= reg_stretch && !(reg_wide && !reg_gfx);
+        s_gfx0    <= reg_gfx;       s_gfx    <= s_gfx0;
+        s_fg0     <= reg_fg;        s_fg     <= s_fg0;
         s_str     <= s_str0;
         s_cs0     <= reg_cur_start; s_cs     <= s_cs0;
         s_ce0     <= reg_cur_end;   s_ce     <= s_ce0;
@@ -195,16 +210,24 @@ module cga_text (
     wire        row_first = s_str ? (vsub == 5'd0) : (dy[3:0] == 4'd0);   // first line of a row
     wire [13:0] rowoff = s_wide ? {1'b0, row, 7'b0}                    // row * 128
                                 : {2'b0, row, 6'b0} + {4'b0, row, 4'b0};  // row * 80
+    wire [7:0]  gline = {row[4:0], yl[3:1]};                // graphics line (0-199)
+    wire [6:0]  gpair = gline[7:1];
 
     // ---- row fetch requests
+    reg  [6:0]  last_pair;
     always @(posedge pclk) begin
         if (prst) begin
-            fr_tgl <= 1'b0; fr_row <= 6'd0;
+            fr_tgl <= 1'b0; fr_row <= 7'd0; last_pair <= 7'h7F;
         end else if (t_x == 11'd2) begin                            // (vrow/vsub are valid)
+            last_pair <= in_area_y ? gpair : 7'h7F;
             if (t_y == 10'd780) begin                               // vertical blanking
-                fr_row <= 6'd0; fr_tgl <= ~fr_tgl;
+                fr_row <= 7'd0; fr_tgl <= ~fr_tgl;
+            end else if (s_gfx) begin
+                if (in_area_y && gpair != last_pair && gpair < 7'd99) begin
+                    fr_row <= gpair + 7'd1; fr_tgl <= ~fr_tgl;
+                end
             end else if (in_area_y && row_first && row + 6'd1 < ROWS) begin
-                fr_row <= row + 6'd1; fr_tgl <= ~fr_tgl;
+                fr_row <= {1'b0, row} + 7'd1; fr_tgl <= ~fr_tgl;
             end
         end
     end
@@ -218,10 +241,11 @@ module cga_text (
     reg [7:0]  a_lb;
     reg [2:0]  a_xb;
     reg [3:0]  a_yl;
-    reg        a_in, a_hs, a_vs;
+    reg        a_in, a_hs, a_vs, a_b1;
     always @(posedge pclk) begin
         a_cell <= s_start + rowoff + {7'b0, col};
-        a_lb   <= {row[0], col};
+        a_lb   <= s_gfx ? {gpair[0], gline[0], col[6:1]} : {row[0], col};
+        a_b1   <= col[0];                   // graphics: the odd byte of the word
         a_xb   <= xb;
         a_yl   <= yl;
         a_in   <= in_area && s_ctl[1];
@@ -231,9 +255,10 @@ module cga_text (
     // ---- stage B: line buffer read
     reg [2:0]  b_xb;
     reg [3:0]  b_yl;
-    reg        b_in, b_hs, b_vs, b_cur;
+    reg        b_in, b_hs, b_vs, b_cur, b_b1;
     always @(posedge pclk) begin
         lb_q  <= lbuf[a_lb];
+        b_b1  <= a_b1;
         b_xb  <= a_xb;
         b_yl  <= a_yl;
         b_in  <= a_in;
@@ -246,19 +271,21 @@ module cga_text (
     reg [7:0] font [0:4095];
     initial $readmemh(`FONT_HEX, font);
 
-    reg [7:0]  c_bits;
+    reg [7:0]  c_font, c_gbits;
     reg [7:0]  c_attr;
     reg [2:0]  c_xb;
     reg        c_in, c_hs, c_vs, c_cur;
     always @(posedge pclk) begin
-        c_bits <= font[{lb_q[7:0], b_yl}];
-        c_attr <= lb_q[15:8];
-        c_xb   <= b_xb;
-        c_in   <= b_in;
-        c_hs   <= b_hs;
-        c_vs   <= b_vs;
-        c_cur  <= b_cur && !s_cs[4] && cur_phase && (b_yl >= s_cs[3:0]) && (b_yl <= s_ce);
+        c_font  <= font[{lb_q[7:0], b_yl}];
+        c_gbits <= b_b1 ? lb_q[15:8] : lb_q[7:0];
+        c_attr  <= s_gfx ? {4'h0, s_fg} : lb_q[15:8];
+        c_xb    <= b_xb;
+        c_in    <= b_in;
+        c_hs    <= b_hs;
+        c_vs    <= b_vs;
+        c_cur   <= b_cur && !s_gfx && !s_cs[4] && cur_phase && (b_yl >= s_cs[3:0]) && (b_yl <= s_ce);
     end
+    wire [7:0] c_bits = s_gfx ? c_gbits : c_font;
 
     // ---- stage D: colour
     function [17:0] cga_rgb;                // {r, g, b}, 6 bits each

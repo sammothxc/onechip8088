@@ -370,6 +370,19 @@ keyboard.**
   position). Confirmed on hardware.
 - Next: SW1 = turbo.
 
+**CGA 640x200 graphics + LEDs 2026-12-13.** ELKSWeb (a graphical browser for ELKS) sets BIOS
+mode 6 and draws pixels into B8000; the display only had text, so it showed coloured garbage.
+- Mode register bit 1 now switches `cga_text` to 640x200 at 1 bpp: foreground = 3D9h bits 3:0 on
+  black. It sits on the 80x25 grid (a cell = 1 byte x 8 graphics lines), so it's line-doubled to
+  640x400 centred, or stretched to 960x750 with SW4 like text. The row fetcher copies a pair of
+  graphics lines per request (40 words from each bank, B8000 and BA000). Modes 4/5 (320x200, 2 bpp)
+  aren't decoded. `fw/gfxtest.asm` is a boot-sector test; `tb_soc +frame=out.ppm` dumps the LCD.
+- `fw/sdrom.asm`: in 128x48 (SW2) it hooks INT 10h (the BIOS's moves to INT 42h, as on an EGA) and
+  puts 128x48 back after a text mode set, so a graphics program can restore the console.
+- LEDs: LED1 = Caps Lock (toggles on each Caps Lock release, as ELKS does), LED2 = disk activity
+  (SD SPI traffic or a link-disk request, held >= 24 ms). The rest, LED9 included, are off; the
+  LED value/mode registers and `ocb.py leds` are gone. Board register 0 reads the two LEDs.
+
 **SD speed 2026-11-24.** `rtl/sd_dma.v` moves a 512-byte block between the SPI bus and memory
 (ports 2C8h-2CBh; its writes invalidate the cache like the host's), and the disk ROM uses CMD18/
 CMD25 multi-block transfers for requests of more than one sector (falling back to single sectors
@@ -520,7 +533,7 @@ Still open:
 - **The multi-CPU plan:** a PicoRV32 build on the same SDRAM, video, debug bridge and link (a separate
   bitstream, shared blocks).
 - **Turbo:** 9.54 MHz.
-- **Video:** CGA graphics modes (text memory is now in SDRAM, so the space is there); 40×25 text;
+- **Video:** CGA 320x200 4-colour (modes 4/5; 640x200 is done); 40×25 text;
   640×480 into the LCD scaler as a softer alternative to the SW4 stretch.
 - **Sound:** PC speaker is part of M4. Adlib via jtopl only if logic room remains.
 - **Keyboard and mouse:** a soft USB host on the USB-A port is probably not worth the logic.

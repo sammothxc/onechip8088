@@ -284,12 +284,27 @@ module tb_soc;
     // ---------------------------------------------------------------- screen and POST
     // +vidcheck: every displayed cell the renderer reads from the line buffer must match SDRAM
     // (a row can lag by up to one row time when the CPU writes it after it was fetched)
-    integer vchk = 0, vbad = 0;
-    reg     vchk_on, p_in = 1'b0;
+    // In graphics the word is the one holding the pixel's byte: bank (line & 1), offset
+    // (start + (line >> 1) * 40 + col / 2) mod 1000h words.
+    integer vchk = 0, vbad = 0, gvchk = 0;
+    reg     vchk_on, p_in = 1'b0, p_gfx = 1'b0, q_gfx = 1'b0;
     reg [13:0] p_cell;
+    reg [7:0]  q_gl, p_gl;
+    reg [6:0]  q_col, p_col;
+    reg [19:0] g_a;
     initial vchk_on = $test$plusargs("vidcheck");
     always @(posedge dut.pclk) if (vchk_on) begin
-        if (p_in) begin
+        if (p_in && p_gfx) begin
+            gvchk = gvchk + 1;
+            g_a = 20'hB8000 + (p_gl[0] ? 20'h2000 : 20'h0) +
+                  (((dut.vid.s_start + (p_gl >> 1) * 40 + (p_col >> 1)) & 12'hFFF) * 2);
+            if (dut.vid.lb_q !== {peek(g_a + 1), peek(g_a)}) begin
+                vbad = vbad + 1;
+                if (vbad <= 5)
+                    $display("[%0d ms] vidcheck: line %0d byte %0d shows %04h, SDRAM %05h has %02h%02h",
+                             now_ms(0), p_gl, p_col, dut.vid.lb_q, g_a, peek(g_a + 1), peek(g_a));
+            end
+        end else if (p_in) begin
             vchk = vchk + 1;
             if (dut.vid.lb_q !== {peek(20'hB8000 + ((p_cell * 2 + 1) & 16'h7FFF)),
                                   peek(20'hB8000 + ((p_cell * 2) & 16'h7FFF))}) begin
@@ -302,7 +317,37 @@ module tb_soc;
         end
         p_in   <= dut.vid.a_in;
         p_cell <= dut.vid.a_cell;
+        q_gl   <= dut.vid.gline;  p_gl  <= q_gl;    // (gline/col: the values a_* are taken from)
+        q_col  <= dut.vid.col;    p_col <= q_col;
+        q_gfx  <= dut.vid.s_gfx;  p_gfx <= q_gfx;
     end
+
+    // +frame=path: at the end, write the last whole frame on the LCD as a PPM (1024x768, ASCII).
+    // The colour outputs trail timing's t_x/t_y by four pixel clocks (stages A-D).
+    reg [8*256-1:0] frame_path;
+    reg     frame_on;
+    reg [17:0] fb [0:1024*768-1];
+    reg [10:0] fx [0:3];
+    reg [9:0]  fy [0:3];
+    integer fi;
+    initial frame_on = $value$plusargs("frame=%s", frame_path);
+    always @(posedge dut.pclk) if (frame_on) begin
+        for (fi = 3; fi > 0; fi = fi - 1) begin fx[fi] <= fx[fi - 1]; fy[fi] <= fy[fi - 1]; end
+        fx[0] <= dut.vid.t_x; fy[0] <= dut.vid.t_y;
+        if (fx[3] < 11'd1024 && fy[3] < 10'd768)
+            fb[fy[3] * 1024 + fx[3]] <= {dut.vga_r, dut.vga_g, dut.vga_b};
+    end
+    task dump_frame;
+        integer fd, k;
+        begin
+            fd = $fopen(frame_path, "wb");
+            $fwrite(fd, "P3\n1024 768\n63\n");
+            for (k = 0; k < 1024 * 768; k = k + 1)
+                $fwrite(fd, "%0d %0d %0d\n", fb[k][17:12], fb[k][11:6], fb[k][5:0]);
+            $fclose(fd);
+            $display("frame written to %0s", frame_path);
+        end
+    endtask
 
     // ...and in the stretched layout, the cell and font position of every pixel against
     // (x - 32) / 12 and (y - 9) / 30, computed here independently
@@ -529,8 +574,9 @@ module tb_soc;
                             bs_run, bs_wait, $rtoi(100.0 * bs_wait / bs_run), bs_cyc, bs_mem, bs_memwait / bs_mem, (bs_memwait * 10 / bs_mem) % 10);
         if (bs_on) $display("cache: %0d hits, %0d misses (%0d%% hits)", dut.cache_hits, dut.cache_misses,
                             $rtoi(100.0 * dut.cache_hits / (dut.cache_hits + dut.cache_misses + 1)));
-        if (vchk_on) $display("vidcheck: %0d pixels checked, %0d mismatches; geocheck (stretched): %0d pixels, %0d wrong",
-                              vchk, vbad, gchk, gbad);
+        if (vchk_on) $display("vidcheck: %0d text + %0d graphics pixels checked, %0d mismatches; geocheck (stretched): %0d pixels, %0d wrong",
+                              vchk, gvchk, vbad, gchk, gbad);
+        if (frame_on) dump_frame;
         if ($test$plusargs("history")) dump_ring;
         $finish;
     end
